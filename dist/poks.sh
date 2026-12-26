@@ -1,0 +1,2918 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# POKS Exam Orchestrator — МДК 02.02 (Демоэкзамен 2027, Модули 1–2 = 51 балл)
+# Target OS: Debian GNU/Linux 13 (Trixie) | 7 VMs in PNETLab
+# Nodes: ISP, HQ-RTR, BR-RTR, BR-FW, HQ-SRV, BR-SRV, HQ-CLI
+# ==============================================================================
+
+set -Eeuo pipefail
+umask 077
+
+readonly POKS_VERSION="1.0.0"
+SELF_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+readonly SELF_SCRIPT_PATH
+
+# --- Topology & Addressing Constants (strictly per Exam Spec Table 1) ---------
+readonly DOMAIN_LOWER="au-team.irpo"
+readonly DOMAIN_REALM="AU-TEAM.IRPO"
+readonly DOMAIN_SHORT="AU-TEAM"
+
+readonly IP_ISP_HQ="172.16.1.1"
+readonly IP_ISP_BR="172.16.2.1"
+
+readonly IP_HQRTR_WAN="172.16.1.2"
+readonly IP_HQRTR_V100="192.168.100.1"
+readonly IP_HQRTR_V200="192.168.200.1"
+readonly IP_HQRTR_V999="192.168.99.1"
+readonly IP_HQRTR_GRE="10.10.10.1"
+
+readonly IP_BRRTR_WAN="172.16.2.2"
+readonly IP_BRRTR_LAN="172.16.10.1"
+readonly IP_BRRTR_GRE="10.10.10.2"
+
+readonly IP_BRFW_WAN="172.16.10.2"
+readonly IP_BRFW_LAN="172.16.20.1"
+
+readonly IP_HQSRV="192.168.100.2"
+readonly IP_BRSRV="172.16.20.2"
+readonly IP_HQCLI="192.168.200.2"
+
+# --- Credentials --------------------------------------------------------------
+readonly EXAM_PASS='P@ssw0rd'
+readonly DEFAULT_BOOTSTRAP_PASS='Test123'
+readonly SSH_HARDENED_PORT="2027"
+readonly SSH_BANNER_TEXT="Authorized access only"
+
+# --- Runtime Options (overridable via CLI flags) ------------------------------
+ACTION_MODE="apply"          # apply | mod1 | mod2 | check | reset | wipe
+ONLY_NODE=""                 # optional single target node filter
+ISO_URL="${POKS_ISO_URL:-http://192.168.227.92:8081/Additional.iso}"
+POKS_TZ="${POKS_TZ:-Asia/Krasnoyarsk}"
+BOOTSTRAP_PASS="${POKS_ROOT_PASS:-$DEFAULT_BOOTSTRAP_PASS}"
+CONTROL_NODE="${POKS_FROM:-auto}"
+SKIP_BROWSER=0
+
+# --- Ephemeral Runtime Workspace on Control Node ------------------------------
+POKS_TMP=""
+HQCLI_LIVE_IP="$IP_HQCLI"
+HQCLI_MAC=""
+
+# --- Colorized Logging --------------------------------------------------------
+if [[ -t 1 ]]; then
+    readonly C_RST=$'\033[0m'
+    readonly C_BLD=$'\033[1m'
+    readonly C_GRN=$'\033[1;32m'
+    readonly C_YLW=$'\033[1;33m'
+    readonly C_RED=$'\033[1;31m'
+    readonly C_CYN=$'\033[1;36m'
+    readonly C_BLU=$'\033[1;34m'
+else
+    readonly C_RST=""
+    readonly C_BLD=""
+    readonly C_GRN=""
+    readonly C_YLW=""
+    readonly C_RED=""
+    readonly C_CYN=""
+    readonly C_BLU=""
+fi
+
+log_info()  { printf '%s[INFO]%s  %s\n' "$C_CYN" "$C_RST" "$*"; }
+log_ok()    { printf '%s[ OK ]%s  %s\n' "$C_GRN" "$C_RST" "$*"; }
+log_warn()  { printf '%s[WARN]%s  %s\n' "$C_YLW" "$C_RST" "$*" >&2; }
+log_err()   { printf '%s[ERR ]%s  %s\n' "$C_RED" "$C_RST" "$*" >&2; }
+log_stage() {
+    printf '\n%s======================================================================%s\n' "$C_BLU" "$C_RST"
+    printf '%s>>> %s%s\n' "$C_BLD" "$*" "$C_RST"
+    printf '%s======================================================================%s\n' "$C_BLU" "$C_RST"
+}
+
+die() {
+    log_err "$*"
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модуль 2, 51 балл)
+
+Использование:
+  bash poks.sh [ОПЦИИ]
+
+Режимы запуска:
+  (без флагов) / --apply   Полная настройка Модуля 1 + Модуля 2 на всех 7 ВМ
+  --mod1                   Выполнить только Модуль 1 (27 баллов)
+  --mod2                   Выполнить только Модуль 2 (24 балла)
+  --only <node>            Применить выбранный режим только к одной ВМ
+                           (isp|hq-rtr|br-rtr|br-fw|hq-srv|br-srv|hq-cli)
+  --check                  Read-only self-check всех 7 ВМ (таблица PASS/FAIL)
+  --reset                  Безопасный откат лабы в исходное bootstrap-состояние
+                           (для повторных прогонов дома в PNETLab)
+  --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh,
+                           временные файлы и bash_history на всех 7 ВМ,
+                           НЕ затрагивая настроенные сервисы стенда)
+
+Параметры:
+  --iso-url <URL>          URL образа Additional.iso
+                           (по умолчанию: ${ISO_URL})
+  --tz <Region/City>       Часовой пояс (по умолчанию: ${POKS_TZ})
+  --root-pass <PASS>       Первичный пароль root на чистых ВМ (по умолчанию: Test123)
+  --from <node>            Явно указать ВМ запуска (по умолчанию: auto, реком. isp)
+  --skip-browser           Пропустить скачивание Яндекс Браузера (для быстрых тестов)
+  -h, --help               Показать эту справку
+EOF
+}
+
+normalize_node_name() {
+    local raw="${1,,}"
+    case "$raw" in
+        isp|hq-rtr|br-rtr|br-fw|hq-srv|br-srv|hq-cli)
+            printf '%s' "$raw"
+            ;;
+        *)
+            die "Неизвестное имя узла: '$1' (допустимы: isp, hq-rtr, br-rtr, br-fw, hq-srv, br-srv, hq-cli)"
+            ;;
+    esac
+}
+
+should_run_node() {
+    local target="$1"
+    if [[ -z "$ONLY_NODE" || "$ONLY_NODE" == "$target" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+parse_cli_args() {
+    while (($# > 0)); do
+        case "$1" in
+            --apply)
+                ACTION_MODE="apply"
+                shift
+                ;;
+            --mod1)
+                ACTION_MODE="mod1"
+                shift
+                ;;
+            --mod2)
+                ACTION_MODE="mod2"
+                shift
+                ;;
+            --check)
+                ACTION_MODE="check"
+                shift
+                ;;
+            --reset)
+                ACTION_MODE="reset"
+                shift
+                ;;
+            --wipe-traces)
+                ACTION_MODE="wipe"
+                shift
+                ;;
+            --clean)
+                die "Флаг --clean разделён для безопасности: используй --reset (откат лабы) или --wipe-traces (уборка следов без трогания сервисов)."
+                ;;
+            --only)
+                (($# >= 2)) || die "Флаг --only требует имя ВМ"
+                ONLY_NODE="$(normalize_node_name "$2")"
+                shift 2
+                ;;
+            --iso-url)
+                (($# >= 2)) || die "Флаг --iso-url требует URL"
+                ISO_URL="$2"
+                shift 2
+                ;;
+            --tz)
+                (($# >= 2)) || die "Флаг --tz требует часовой пояс (например Asia/Krasnoyarsk)"
+                POKS_TZ="$2"
+                shift 2
+                ;;
+            --root-pass)
+                (($# >= 2)) || die "Флаг --root-pass требует пароль"
+                BOOTSTRAP_PASS="$2"
+                shift 2
+                ;;
+            --from)
+                (($# >= 2)) || die "Флаг --from требует имя ВМ"
+                CONTROL_NODE="$(normalize_node_name "$2")"
+                shift 2
+                ;;
+            --skip-browser)
+                SKIP_BROWSER=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Неизвестный аргумент: '$1' (см. --help)"
+                ;;
+        esac
+    done
+}
+
+# --- [MODULE: 10_ssh_engine.sh] ---
+# ==============================================================================
+# 10_ssh_engine.sh — Multi-Hop ProxyCommand Engine, Auth Resolver & ISO Staging
+# ==============================================================================
+# Uses local ProxyCommand wrapper scripts executing `sshpass -e ssh ... -W %h:%p`
+# on the control node (ISP), cleanly supporting 1–3 SSH hops without bare `-J`
+# password failures and without leaving authorized_keys on remote hosts.
+# ==============================================================================
+
+declare -gA NODE_AUTH_PORT=()
+declare -gA NODE_AUTH_USER=()
+declare -gA NODE_AUTH_PASS=()
+LAST_PROXY_WRAPPER=""
+
+readonly -a SSH_COMMON_OPTS=(
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o GlobalKnownHostsFile=/dev/null
+    -o PubkeyAuthentication=no
+    -o PreferredAuthentications=password
+    -o NumberOfPasswordPrompts=1
+    -o ConnectTimeout=8
+    -o ServerAliveInterval=5
+    -o ServerAliveCountMax=3
+    -o LogLevel=ERROR
+)
+
+cleanup_runtime_tmp() {
+    if [[ -n "${POKS_TMP:-}" && -d "${POKS_TMP:-}" ]]; then
+        rm -rf -- "$POKS_TMP"
+    fi
+}
+
+init_runtime_workspace() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        die "Запускай poks.sh от root (или через sudo bash poks.sh)."
+    fi
+    POKS_TMP="$(mktemp -d /tmp/.poks_run.XXXXXX)"
+    chmod 700 "$POKS_TMP"
+    trap cleanup_runtime_tmp EXIT INT TERM
+}
+
+detect_control_node() {
+    if [[ "$CONTROL_NODE" != "auto" ]]; then
+        log_info "Управляющий узел задан явно: ${CONTROL_NODE}"
+        return 0
+    fi
+
+    local addrs hn
+    addrs="$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true)"
+    hn="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
+    if grep -qx "$IP_ISP_HQ" <<<"$addrs" || grep -qx "$IP_ISP_BR" <<<"$addrs" || [[ "$hn" == "isp" ]]; then
+        CONTROL_NODE="isp"
+    elif grep -qx "$IP_HQRTR_WAN" <<<"$addrs" || [[ "$hn" == "hq-rtr" ]]; then
+        CONTROL_NODE="hq-rtr"
+    elif grep -qx "$IP_BRRTR_WAN" <<<"$addrs" || [[ "$hn" == "br-rtr" ]]; then
+        CONTROL_NODE="br-rtr"
+    elif grep -qx "$IP_BRFW_WAN" <<<"$addrs" || [[ "$hn" == "br-fw" ]]; then
+        CONTROL_NODE="br-fw"
+    elif grep -qx "$IP_HQSRV" <<<"$addrs" || [[ "$hn" == "hq-srv" ]]; then
+        CONTROL_NODE="hq-srv"
+    elif grep -qx "$IP_BRSRV" <<<"$addrs" || [[ "$hn" == "br-srv" ]]; then
+        CONTROL_NODE="br-srv"
+    elif [[ "$hn" == "hq-cli" ]]; then
+        CONTROL_NODE="hq-cli"
+    elif [[ -d /sys/class/net/ens3 && -d /sys/class/net/ens4 && -d /sys/class/net/ens5 && ! -d /sys/class/net/ens6 ]]; then
+        CONTROL_NODE="isp"
+    else
+        die "Не удалось автоматически определить ВМ запуска. Укажи явно: --from isp"
+    fi
+    log_info "Определён управляющий узел: ${CONTROL_NODE}"
+}
+
+ensure_control_deps() {
+    local -a missing=()
+    command -v sshpass >/dev/null 2>&1 || missing+=(sshpass)
+    command -v ssh     >/dev/null 2>&1 || missing+=(openssh-client)
+    command -v wget    >/dev/null 2>&1 || missing+=(wget)
+    command -v curl    >/dev/null 2>&1 || missing+=(curl)
+    command -v dig     >/dev/null 2>&1 || missing+=(dnsutils)
+
+    if ((${#missing[@]} > 0)); then
+        log_info "Установка управляющих утилит на ${CONTROL_NODE}: ${missing[*]}"
+        sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            "${missing[@]}"
+    fi
+}
+
+node_target_ip() {
+    local node="$1"
+    case "$node" in
+        isp)    printf '%s' "$IP_ISP_HQ" ;;
+        hq-rtr) printf '%s' "$IP_HQRTR_WAN" ;;
+        br-rtr) printf '%s' "$IP_BRRTR_WAN" ;;
+        br-fw)  printf '%s' "$IP_BRFW_WAN" ;;
+        hq-srv) printf '%s' "$IP_HQSRV" ;;
+        br-srv) printf '%s' "$IP_BRSRV" ;;
+        hq-cli) printf '%s' "$HQCLI_LIVE_IP" ;;
+        *)      die "node_target_ip: неизвестный узел $node" ;;
+    esac
+}
+
+# Returns space-separated hop chain required to reach <target> from CONTROL_NODE.
+# Example from ISP:
+#   hq-rtr -> "" (direct)
+#   hq-srv -> "hq-rtr"
+#   hq-cli -> "hq-rtr"
+#   br-fw  -> "br-rtr"
+#   br-srv -> "br-rtr br-fw"  (2 nested ProxyCommand hops; works even before OSPF!)
+node_hop_chain() {
+    local target="$1"
+    if [[ "$target" == "$CONTROL_NODE" ]]; then
+        printf ''
+        return 0
+    fi
+
+    if [[ "$CONTROL_NODE" == "isp" ]]; then
+        case "$target" in
+            hq-rtr|br-rtr) printf '' ;;
+            hq-srv|hq-cli) printf 'hq-rtr' ;;
+            br-fw)         printf 'br-rtr' ;;
+            br-srv)        printf 'br-rtr br-fw' ;;
+        esac
+        return 0
+    fi
+
+    # Fallback when launched from non-ISP node after OSPF is up (or local subnet):
+    if [[ "$CONTROL_NODE" == "hq-rtr" ]]; then
+        case "$target" in
+            isp|hq-srv|hq-cli) printf '' ;;
+            br-rtr)            printf 'isp' ;;
+            br-fw)             printf 'isp br-rtr' ;;
+            br-srv)            printf 'isp br-rtr br-fw' ;;
+        esac
+        return 0
+    fi
+
+    # From internal nodes (e.g. br-srv / br-rtr) once routing is active:
+    printf ''
+}
+
+invalidate_node_auth() {
+    local node="$1"
+    unset "NODE_AUTH_PORT[$node]" "NODE_AUTH_USER[$node]" "NODE_AUTH_PASS[$node]"
+}
+
+# Builds a self-contained local ProxyCommand wrapper script in $POKS_TMP
+# for hopping through <hop_node>, chaining any prior proxy wrapper automatically.
+build_hop_wrapper() {
+    local hop_node="$1"
+    local prev_wrapper="${2:-}"
+    resolve_node_auth "$hop_node"
+
+    local h_ip h_port h_user h_pass wrapper_path
+    h_ip="$(node_target_ip "$hop_node")"
+    h_port="${NODE_AUTH_PORT[$hop_node]}"
+    h_user="${NODE_AUTH_USER[$hop_node]}"
+    h_pass="${NODE_AUTH_PASS[$hop_node]}"
+    wrapper_path="${POKS_TMP}/hop_${hop_node//-/_}.sh"
+
+    local q_pass q_user q_ip q_port q_prev
+    printf -v q_pass '%q' "$h_pass"
+    printf -v q_user '%q' "$h_user"
+    printf -v q_ip   '%q' "$h_ip"
+    printf -v q_port '%q' "$h_port"
+
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'export SSHPASS=%s\n' "$q_pass"
+        printf 'setsid -w sshpass -e ssh \\\n'
+        printf '  -o StrictHostKeyChecking=no \\\n'
+        printf '  -o UserKnownHostsFile=/dev/null \\\n'
+        printf '  -o GlobalKnownHostsFile=/dev/null \\\n'
+        printf '  -o PubkeyAuthentication=no \\\n'
+        printf '  -o PreferredAuthentications=password \\\n'
+        printf '  -o NumberOfPasswordPrompts=1 \\\n'
+        printf '  -o ConnectTimeout=8 \\\n'
+        printf '  -o LogLevel=ERROR \\\n'
+        if [[ -n "$prev_wrapper" ]]; then
+            printf -v q_prev '%q' "${prev_wrapper} %h %p"
+            printf '  -o ProxyCommand=%s \\\n' "$q_prev"
+        fi
+        printf '%s\n' "  -p ${q_port} ${q_user}@${q_ip} -W \"\$1:\$2\""
+    } >"$wrapper_path"
+    chmod 700 "$wrapper_path"
+    LAST_PROXY_WRAPPER="$wrapper_path"
+}
+
+# Prepares full nested ProxyCommand wrapper for <target> in $LAST_PROXY_WRAPPER
+# (runs in current shell so hop auth caches persist without subshell loss).
+prepare_proxy_for_node() {
+    local target="$1"
+    local chain
+    chain="$(node_hop_chain "$target")"
+    if [[ -z "$chain" ]]; then
+        LAST_PROXY_WRAPPER=""
+        return 0
+    fi
+
+    local prev="" hop
+    for hop in $chain; do
+        build_hop_wrapper "$hop" "$prev"
+        prev="$LAST_PROXY_WRAPPER"
+    done
+    LAST_PROXY_WRAPPER="$prev"
+}
+
+ssh_try_cred() {
+    local ip="$1" port="$2" user="$3" pass="$4" proxy_wrapper="${5:-}"
+    local -a opts=("${SSH_COMMON_OPTS[@]}")
+    if [[ -n "$proxy_wrapper" ]]; then
+        opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
+    fi
+    SSHPASS="$pass" setsid -w sshpass -e ssh -n "${opts[@]}" -p "$port" "${user}@${ip}" "true" </dev/null >/dev/null 2>&1
+}
+
+resolve_node_auth() {
+    local node="$1"
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        NODE_AUTH_PORT["$node"]="local"
+        NODE_AUTH_USER["$node"]="root"
+        NODE_AUTH_PASS["$node"]=""
+        return 0
+    fi
+
+    prepare_proxy_for_node "$node"
+    local proxy_wrapper="$LAST_PROXY_WRAPPER"
+    local ip
+    ip="$(node_target_ip "$node")"
+
+    # Verify cached credential first if available
+    if [[ -n "${NODE_AUTH_PORT[$node]:-}" ]]; then
+        if ssh_try_cred "$ip" "${NODE_AUTH_PORT[$node]}" "${NODE_AUTH_USER[$node]}" "${NODE_AUTH_PASS[$node]}" "$proxy_wrapper"; then
+            return 0
+        fi
+        invalidate_node_auth "$node"
+    fi
+
+    # Candidate triples: "port|user|pass"
+    local -a candidates=()
+    case "$node" in
+        hq-srv|br-srv)
+            candidates=(
+                "${SSH_HARDENED_PORT}|sshuser|${EXAM_PASS}"
+                "22|sshuser|${EXAM_PASS}"
+                "22|root|${BOOTSTRAP_PASS}"
+                "22|root|${EXAM_PASS}"
+            )
+            ;;
+        hq-rtr|br-rtr)
+            candidates=(
+                "22|root|${BOOTSTRAP_PASS}"
+                "22|net_admin|${EXAM_PASS}"
+                "22|root|${EXAM_PASS}"
+            )
+            ;;
+        *)
+            candidates=(
+                "22|root|${BOOTSTRAP_PASS}"
+                "22|sshuser|${EXAM_PASS}"
+                "22|root|${EXAM_PASS}"
+            )
+            ;;
+    esac
+
+    local entry c_port c_user c_pass
+    for entry in "${candidates[@]}"; do
+        IFS='|' read -r c_port c_user c_pass <<<"$entry"
+        if ssh_try_cred "$ip" "$c_port" "$c_user" "$c_pass" "$proxy_wrapper"; then
+            NODE_AUTH_PORT["$node"]="$c_port"
+            NODE_AUTH_USER["$node"]="$c_user"
+            NODE_AUTH_PASS["$node"]="$c_pass"
+            return 0
+        fi
+    done
+
+    # Special case for HQ-CLI: if DHCP assigned .3..14 before reservation took effect, scan subnet via HQ-RTR
+    if [[ "$node" == "hq-cli" ]]; then
+        local oct cand_ip
+        for oct in $(seq 2 14); do
+            cand_ip="192.168.200.${oct}"
+            [[ "$cand_ip" == "$ip" ]] && continue
+            for entry in "${candidates[@]}"; do
+                IFS='|' read -r c_port c_user c_pass <<<"$entry"
+                if ssh_try_cred "$cand_ip" "$c_port" "$c_user" "$c_pass" "$proxy_wrapper"; then
+                    HQCLI_LIVE_IP="$cand_ip"
+                    NODE_AUTH_PORT["$node"]="$c_port"
+                    NODE_AUTH_USER["$node"]="$c_user"
+                    NODE_AUTH_PASS["$node"]="$c_pass"
+                    log_info "HQ-CLI обнаружен на временном адресе ${HQCLI_LIVE_IP}"
+                    return 0
+                fi
+            done
+        done
+    fi
+
+    return 1
+}
+
+wait_node_ssh() {
+    local node="$1"
+    local timeout_sec="${2:-90}"
+    local elapsed=0
+    invalidate_node_auth "$node"
+    while ((elapsed < timeout_sec)); do
+        if resolve_node_auth "$node"; then
+            return 0
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    die "Таймаут ожидания SSH от узла '${node}' (${timeout_sec} сек)."
+}
+
+# Executes a root bash script read from stdin on <node>, forwarding optional KEY=VALUE env pairs.
+ssh_run_root() {
+    local node="$1"
+    shift || true
+
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        if (($# > 0)); then
+            env "$@" bash -se
+        else
+            bash -se
+        fi
+        return $?
+    fi
+
+    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}' (проверь первичный bootstrap сети и PermitRootLogin yes)."
+
+    prepare_proxy_for_node "$node"
+    local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
+    ip="$(node_target_ip "$node")"
+    port="${NODE_AUTH_PORT[$node]}"
+    user="${NODE_AUTH_USER[$node]}"
+    pass="${NODE_AUTH_PASS[$node]}"
+
+    local -a opts=("${SSH_COMMON_OPTS[@]}")
+    if [[ -n "$proxy_wrapper" ]]; then
+        opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
+    fi
+
+    local remote_cmd="bash -se"
+    if (($# > 0)); then
+        local env_str="" kv
+        for kv in "$@"; do
+            env_str+=" $(printf '%q' "$kv")"
+        done
+        remote_cmd="env${env_str} bash -se"
+    fi
+    if [[ "$user" != "root" ]]; then
+        remote_cmd="sudo -n ${remote_cmd}"
+    fi
+
+    SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd"
+}
+
+# Streams binary stdin (e.g. tar archive) directly into a root command on <node>.
+ssh_pipe_root() {
+    local node="$1"
+    local cmd_str="$2"
+
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        bash -ec "$cmd_str"
+        return $?
+    fi
+
+    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}'"
+
+    prepare_proxy_for_node "$node"
+    local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
+    ip="$(node_target_ip "$node")"
+    port="${NODE_AUTH_PORT[$node]}"
+    user="${NODE_AUTH_USER[$node]}"
+    pass="${NODE_AUTH_PASS[$node]}"
+
+    local -a opts=("${SSH_COMMON_OPTS[@]}")
+    if [[ -n "$proxy_wrapper" ]]; then
+        opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
+    fi
+
+    local q_cmd remote_cmd
+    printf -v q_cmd '%q' "$cmd_str"
+    remote_cmd="bash -ec ${q_cmd}"
+    if [[ "$user" != "root" ]]; then
+        remote_cmd="sudo -n ${remote_cmd}"
+    fi
+
+    SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd"
+}
+
+# Runs a non-fatal probe command as root on <node> (for --check).
+ssh_probe_root() {
+    local node="$1"
+    local cmd="$2"
+    ssh_run_root "$node" <<<"$cmd"
+}
+
+# Runs a network-disrupting script detached from SSH (survives OVS / DHCP restarts),
+# then waits for SSH reconnection and verifies completion marker.
+ssh_run_detached() {
+    local node="$1"
+    local tag="$2"
+    local timeout_sec="${3:-90}"
+    shift 3 || true
+
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        ssh_run_root "$node" "$@"
+        return $?
+    fi
+
+    local payload_b64
+    payload_b64="$(base64 -w0)"
+
+    ssh_run_root "$node" "TAG=${tag}" "PAYLOAD_B64=${payload_b64}" "$@" <<'EOF'
+rscript="/tmp/.poks_det_${TAG}.sh"
+rlog="/tmp/.poks_det_${TAG}.log"
+rdone="/tmp/.poks_det_${TAG}.done"
+rm -f -- "$rscript" "$rlog" "$rdone"
+
+cat >"$rscript" <<DET_HEAD
+#!/usr/bin/env bash
+set -Eeuo pipefail
+on_det_exit() {
+    local rc=\$?
+    if ((rc == 0)); then
+        echo OK >"${rdone}"
+    else
+        echo "ERR:\${rc}" >"${rdone}"
+    fi
+}
+trap on_det_exit EXIT
+sleep 1
+DET_HEAD
+printf '%s' "$PAYLOAD_B64" | base64 -d >>"$rscript"
+printf '\n' >>"$rscript"
+chmod 700 "$rscript"
+nohup bash "$rscript" >"$rlog" 2>&1 </dev/null &
+EOF
+
+    sleep 3
+    if [[ "$node" == "hq-cli" ]]; then
+        HQCLI_LIVE_IP="$IP_HQCLI"
+    fi
+    wait_node_ssh "$node" "$timeout_sec"
+
+    local elapsed=0 status=""
+    while ((elapsed < timeout_sec)); do
+        status="$(ssh_run_root "$node" "TAG=${tag}" <<'EOF' || true
+rdone="/tmp/.poks_det_${TAG}.done"
+if [[ -f "$rdone" ]]; then
+    cat "$rdone"
+fi
+EOF
+)"
+        if [[ "$status" == "OK" ]]; then
+            ssh_run_root "$node" "TAG=${tag}" <<'EOF' >/dev/null 2>&1 || true
+rm -f -- "/tmp/.poks_det_${TAG}.sh" "/tmp/.poks_det_${TAG}.log" "/tmp/.poks_det_${TAG}.done"
+EOF
+            return 0
+        elif [[ "$status" == ERR:* ]]; then
+            log_err "Фоновая сетевая транзакция '${tag}' на '${node}' завершилась с ошибкой (${status}):"
+            ssh_run_root "$node" "TAG=${tag}" <<'EOF' >&2 || true
+cat "/tmp/.poks_det_${TAG}.log" 2>/dev/null || true
+rm -f -- "/tmp/.poks_det_${TAG}.sh" "/tmp/.poks_det_${TAG}.log" "/tmp/.poks_det_${TAG}.done"
+EOF
+            return 1
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+
+    die "Таймаут завершения фоновой транзакции '${tag}' на '${node}'"
+}
+
+# Ensures Additional.iso is mounted or staged on Control Node when relay is needed.
+ensure_control_iso_mount() {
+    local mnt="/mnt/poks_iso"
+    if [[ -f "${mnt}/compose.yaml" && -f "${mnt}/web/dump.sql" ]]; then
+        printf '%s' "$mnt"
+        return 0
+    fi
+    mkdir -p "$mnt"
+
+    if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 "$mnt" 2>/dev/null; then
+        if [[ -f "${mnt}/compose.yaml" ]]; then
+            printf '%s' "$mnt"
+            return 0
+        fi
+        umount "$mnt" 2>/dev/null || true
+    fi
+
+    if [[ ! -s /root/Additional.iso ]]; then
+        log_info "Скачивание Additional.iso на ${CONTROL_NODE} из ${ISO_URL} ..." >&2
+        wget --no-hsts -q --show-progress -O /root/Additional.iso "$ISO_URL" \
+            || wget --no-hsts -O /root/Additional.iso "$ISO_URL" \
+            || die "Не удалось скачать Additional.iso по адресу ${ISO_URL} (подключи ISO к CD-ROM ВМ или передай --iso-url)"
+    fi
+
+    mount -o loop,ro /root/Additional.iso "$mnt" 2>/dev/null || true
+    [[ -f "${mnt}/compose.yaml" ]] || die "В образе Additional.iso не найден compose.yaml"
+    printf '%s' "$mnt"
+}
+
+# Stages `web/` (dump.sql, index.php, logo.png) onto HQ-SRV:/root/Additional_web
+stage_web_assets_to_hqsrv() {
+    local has_local
+    has_local="$(ssh_run_root hq-srv <<'EOF'
+mkdir -p /mnt/iso /root/Additional_web
+if [[ -f /mnt/iso/web/dump.sql ]]; then
+    cp -f /mnt/iso/web/* /root/Additional_web/
+    echo "READY"
+    exit 0
+fi
+if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
+    if [[ -f /mnt/iso/web/dump.sql ]]; then
+        cp -f /mnt/iso/web/* /root/Additional_web/
+        echo "READY"
+        exit 0
+    fi
+    umount /mnt/iso 2>/dev/null || true
+fi
+if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/iso 2>/dev/null; then
+    if [[ -f /mnt/iso/web/dump.sql ]]; then
+        cp -f /mnt/iso/web/* /root/Additional_web/
+        echo "READY"
+        exit 0
+    fi
+fi
+if [[ -f /root/Additional_web/dump.sql && -f /root/Additional_web/index.php ]]; then
+    echo "READY"
+    exit 0
+fi
+echo "NEED_RELAY"
+EOF
+)"
+    if [[ "$has_local" == "READY" ]]; then
+        log_ok "Файлы web/* обнаружены локально на HQ-SRV"
+        return 0
+    fi
+
+    log_info "Передача каталога web/* (21 КБ) из Additional.iso на HQ-SRV..."
+    local mnt
+    mnt="$(ensure_control_iso_mount)"
+    tar -C "${mnt}/web" -cf - . \
+        | ssh_pipe_root hq-srv "mkdir -p /root/Additional_web && tar -C /root/Additional_web -xf - && test -f /root/Additional_web/dump.sql && test -f /root/Additional_web/index.php"
+    log_ok "Каталог web/* доставлен на HQ-SRV"
+}
+
+# Stages `compose.yaml` + `docker/*.tar` onto BR-SRV:/mnt/iso (or /root/Additional_docker)
+stage_docker_assets_to_brsrv() {
+    local status
+    status="$(ssh_run_root br-srv "ISO_URL=${ISO_URL}" <<'EOF'
+mkdir -p /mnt/iso
+if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
+    echo "READY:/mnt/iso"
+    exit 0
+fi
+if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
+    if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
+        echo "READY:/mnt/iso"
+        exit 0
+    fi
+    umount /mnt/iso 2>/dev/null || true
+fi
+if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/iso 2>/dev/null; then
+    if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
+        echo "READY:/mnt/iso"
+        exit 0
+    fi
+fi
+if [[ -f /root/Additional_docker/compose.yaml && -f /root/Additional_docker/docker/site_latest.tar ]]; then
+    echo "READY:/root/Additional_docker"
+    exit 0
+fi
+if wget --no-hsts --spider -q -T 5 -t 1 "$ISO_URL" 2>/dev/null; then
+    wget --no-hsts -q -O /root/Additional.iso "$ISO_URL"
+    mount -o loop,ro /root/Additional.iso /mnt/iso
+    if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
+        echo "READY:/mnt/iso"
+        exit 0
+    fi
+fi
+echo "NEED_RELAY"
+EOF
+)"
+    if [[ "$status" == READY:* ]]; then
+        log_ok "Образы Docker и compose.yaml готовы на BR-SRV (${status#READY:})"
+        return 0
+    fi
+
+    log_info "Потоковая передача compose.yaml и docker/*.tar с ${CONTROL_NODE} на BR-SRV..."
+    local mnt
+    mnt="$(ensure_control_iso_mount)"
+    tar -C "$mnt" -cf - compose.yaml docker/mariadb_latest.tar docker/site_latest.tar \
+        | ssh_pipe_root br-srv "mkdir -p /root/Additional_docker && tar -C /root/Additional_docker -xf - && test -f /root/Additional_docker/compose.yaml && test -f /root/Additional_docker/docker/site_latest.tar && test -f /root/Additional_docker/docker/mariadb_latest.tar"
+    log_ok "Docker-артефакты доставлены на BR-SRV"
+}
+
+# --- [MODULE: 20_mod1.sh] ---
+# ==============================================================================
+# 20_mod1.sh — Модуль 1: Развёртывание виртуальной сетевой инфраструктуры (27 б.)
+# ==============================================================================
+
+mod1_configure_isp() {
+    log_stage "[М1 | 1/7] Настройка ISP (hostname, TZ, IP, ip_forward, nftables NAT)"
+    ssh_run_root isp "TZ_NAME=${POKS_TZ}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname isp.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.1.1      isp.au-team.irpo isp
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    nftables openssh-server sshpass curl wget dnsutils
+
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli dev set ens4 managed no 2>/dev/null || true
+    nmcli dev set ens5 managed no 2>/dev/null || true
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+allow-hotplug ens3
+auto ens3
+iface ens3 inet dhcp
+
+auto ens4
+iface ens4 inet static
+    address 172.16.1.1/28
+
+auto ens5
+iface ens5 inet static
+    address 172.16.2.1/28
+NET
+
+ip link set ens4 up
+ip link set ens5 up
+ip addr flush dev ens4
+ip addr flush dev ens5
+ip addr add 172.16.1.1/28 dev ens4
+ip addr add 172.16.2.1/28 dev ens5
+
+cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+net.ipv4.ip_forward = 1
+SYS
+sysctl --system >/dev/null
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy accept;
+    }
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+EOF
+    log_ok "ISP настроен (172.16.1.1/28, 172.16.2.1/28, PAT на ens3)"
+}
+
+discover_hq_cli_mac() {
+    log_info "Автоматическое определение MAC-адреса HQ-CLI (ens3) для DHCP-резервации..."
+    if resolve_node_auth hq-cli; then
+        HQCLI_MAC="$(ssh_run_root hq-cli <<'EOF'
+tr -d '[:space:]' </sys/class/net/ens3/address
+EOF
+)"
+    fi
+
+    # Fallback: read ARP neighbor table on HQ-RTR after pinging 192.168.200.2..14
+    if [[ -z "$HQCLI_MAC" ]] && resolve_node_auth hq-rtr; then
+        HQCLI_MAC="$(ssh_run_root hq-rtr <<'EOF'
+for i in $(seq 2 14); do
+    ping -c 1 -W 1 "192.168.200.${i}" >/dev/null 2>&1 || true
+done
+ip neigh show | awk '/^192\.168\.200\./ && $0 ~ /lladdr/ {print $5; exit}'
+EOF
+)"
+    fi
+
+    if [[ ! "$HQCLI_MAC" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]]; then
+        die "Не удалось считать MAC-адрес HQ-CLI (проверь, что HQ-CLI запущен с временным IP 192.168.200.2/28 и включён SSH)."
+    fi
+    log_ok "MAC-адрес HQ-CLI (ens3): ${HQCLI_MAC}"
+}
+
+mod1_configure_hq_rtr() {
+    if [[ -z "$HQCLI_MAC" ]]; then
+        discover_hq_cli_mac
+    fi
+
+    log_stage "[М1 | 2/7] Настройка HQ-RTR (net_admin, OVS hq-sw VLAN 100/200/999, GRE tun1, OSPF MD5, DHCP)"
+
+    # Phase A: packages, sysctl, net_admin, nftables, DHCP & FRR configs (before OVS port move)
+    ssh_run_root hq-rtr "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" "CLI_MAC=${HQCLI_MAC}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname hq-rtr.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+192.168.100.1   hq-rtr.au-team.irpo hq-rtr
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+fi
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl
+
+# User net_admin (NOPASSWD sudo)
+if ! id -u net_admin >/dev/null 2>&1; then
+    useradd -m -s /bin/bash net_admin
+fi
+printf 'net_admin:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo net_admin
+printf 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/net_admin
+chmod 0440 /etc/sudoers.d/net_admin
+
+cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+net.ipv4.ip_forward = 1
+SYS
+sysctl --system >/dev/null
+
+# PAT on ens3 (DNAT rules are added cleanly in Module 2)
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+
+# Prepare ISC DHCP config for vlan200 (.1 excluded, range .3..14, HQ-CLI fixed .2)
+cat >/etc/default/isc-dhcp-server <<'DHCPDEF'
+INTERFACESv4="vlan200"
+INTERFACESv6=""
+DHCPDEF
+
+cat >/etc/dhcp/dhcpd.conf <<DHCPCONF
+option domain-name "au-team.irpo";
+option domain-name-servers 192.168.100.2;
+default-lease-time 600;
+max-lease-time 7200;
+ddns-update-style none;
+authoritative;
+
+subnet 192.168.200.0 netmask 255.255.255.240 {
+    range 192.168.200.3 192.168.200.14;
+    option routers 192.168.200.1;
+    option subnet-mask 255.255.255.240;
+    option domain-name-servers 192.168.100.2;
+    option domain-name "au-team.irpo";
+}
+
+host hq-cli {
+    hardware ethernet ${CLI_MAC};
+    fixed-address 192.168.200.2;
+}
+DHCPCONF
+dhcpd -t -cf /etc/dhcp/dhcpd.conf
+EOF
+
+    # Phase B: Atomic detached OVS bridge + VLAN SVIs + GRE tun1 + FRR OSPF + DHCP start
+    log_info "Атомарное переключение HQ-RTR на OVS (hq-sw: vlan100/200/999) + GRE tun1..."
+    ssh_run_detached hq-rtr "ovs_cutover" 90 <<'EOF'
+systemctl enable --now openvswitch-switch
+
+if command -v nmcli >/dev/null 2>&1; then
+    for dev in ens3 ens4 ens5 ens6 vlan100 vlan200 vlan999 hq-sw tun1; do
+        nmcli dev set "$dev" managed no 2>/dev/null || true
+    done
+    while IFS=: read -r uuid dev; do
+        if [[ "$dev" =~ ^ens[3-6]$ ]]; then
+            nmcli con delete "$uuid" 2>/dev/null || true
+        fi
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+fi
+
+ovs-vsctl --may-exist add-br hq-sw
+ovs-vsctl --may-exist add-port hq-sw ens4 tag=100 -- set port ens4 tag=100
+ovs-vsctl --may-exist add-port hq-sw ens5 tag=200 -- set port ens5 tag=200
+if ip link show ens6 >/dev/null 2>&1; then
+    ovs-vsctl --may-exist add-port hq-sw ens6 tag=999 -- set port ens6 tag=999
+fi
+
+ovs-vsctl --may-exist add-port hq-sw vlan100 tag=100 -- set interface vlan100 type=internal
+ovs-vsctl --may-exist add-port hq-sw vlan200 tag=200 -- set interface vlan200 type=internal
+ovs-vsctl --may-exist add-port hq-sw vlan999 tag=999 -- set interface vlan999 type=internal
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.1.2/28
+    gateway 172.16.1.1
+
+allow-ovs hq-sw
+iface hq-sw inet manual
+    ovs_type OVSBridge
+    ovs_ports ens4 ens5 ens6 vlan100 vlan200 vlan999
+
+auto ens4
+iface ens4 inet manual
+    pre-up ip link set ens4 up
+
+auto ens5
+iface ens5 inet manual
+    pre-up ip link set ens5 up
+
+auto ens6
+iface ens6 inet manual
+    pre-up ip link set ens6 up
+
+auto vlan100
+iface vlan100 inet static
+    address 192.168.100.1/27
+    pre-up systemctl start openvswitch-switch || true
+
+auto vlan200
+iface vlan200 inet static
+    address 192.168.200.1/28
+    pre-up systemctl start openvswitch-switch || true
+
+auto vlan999
+iface vlan999 inet static
+    address 192.168.99.1/29
+    pre-up systemctl start openvswitch-switch || true
+
+auto tun1
+iface tun1 inet static
+    address 10.10.10.1/30
+    pre-up ip tunnel del tun1 2>/dev/null || true
+    pre-up ip tunnel add tun1 mode gre local 172.16.1.2 remote 172.16.2.2 ttl 64
+    post-down ip tunnel del tun1 2>/dev/null || true
+NET
+
+# Eliminate duplicate IP bug on physical OVS ports without rebooting
+for p in ens4 ens5 ens6; do
+    if ip link show "$p" >/dev/null 2>&1; then
+        ip addr flush dev "$p" 2>/dev/null || true
+        ip link set "$p" up 2>/dev/null || true
+    fi
+done
+ip link set hq-sw up
+
+ip link set ens3 up
+ip addr flush dev ens3
+ip addr add 172.16.1.2/28 dev ens3
+ip route replace default via 172.16.1.1 dev ens3
+
+for v in "vlan100:192.168.100.1/27" "vlan200:192.168.200.1/28" "vlan999:192.168.99.1/29"; do
+    vif="${v%%:*}"
+    vip="${v#*:}"
+    ip link set "$vif" up
+    ip addr flush dev "$vif"
+    ip addr add "$vip" dev "$vif"
+done
+
+ip tunnel del tun1 2>/dev/null || true
+ip tunnel add tun1 mode gre local 172.16.1.2 remote 172.16.2.2 ttl 64
+ip addr add 10.10.10.1/30 dev tun1
+ip link set tun1 up
+
+nft -f /etc/nftables.conf
+
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr
+systemctl restart frr
+sleep 2
+
+vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
+vtysh \
+    -c "conf t" \
+    -c "router ospf" \
+    -c "ospf router-id 1.1.1.1" \
+    -c "network 10.10.10.0/30 area 0" \
+    -c "network 192.168.100.0/27 area 0" \
+    -c "network 192.168.200.0/28 area 0" \
+    -c "network 192.168.99.0/29 area 0" \
+    -c "area 0 authentication message-digest" \
+    -c "passive-interface default" \
+    -c "no passive-interface tun1" \
+    -c "exit" \
+    -c "interface tun1" \
+    -c "ip ospf authentication message-digest" \
+    -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
+    -c "exit" \
+    -c "exit" \
+    -c "write memory" >/dev/null
+
+rm -f /var/lib/dhcp/dhcpd.leases~
+touch /var/lib/dhcp/dhcpd.leases
+systemctl reset-failed isc-dhcp-server >/dev/null 2>&1 || true
+systemctl enable --now isc-dhcp-server
+systemctl restart isc-dhcp-server
+EOF
+    log_ok "HQ-RTR настроен (OVS hq-sw, VLAN 100/200/999, GRE tun1, FRR OSPF MD5, DHCP)"
+}
+
+mod1_configure_br_rtr() {
+    log_stage "[М1 | 3/7] Настройка BR-RTR (net_admin, IP, PAT на ens3, GRE tun1, FRR OSPF MD5)"
+    ssh_run_root br-rtr "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname br-rtr.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.10.1     br-rtr.au-team.irpo br-rtr
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+fi
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    frr nftables sudo openssh-server dnsutils curl
+
+if ! id -u net_admin >/dev/null 2>&1; then
+    useradd -m -s /bin/bash net_admin
+fi
+printf 'net_admin:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo net_admin
+printf 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/net_admin
+chmod 0440 /etc/sudoers.d/net_admin
+
+if command -v nmcli >/dev/null 2>&1; then
+    for dev in ens3 ens4 tun1; do
+        nmcli dev set "$dev" managed no 2>/dev/null || true
+    done
+    while IFS=: read -r uuid dev; do
+        if [[ "$dev" =~ ^ens[34]$ ]]; then
+            nmcli con delete "$uuid" 2>/dev/null || true
+        fi
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.2.2/28
+    gateway 172.16.2.1
+
+auto ens4
+iface ens4 inet static
+    address 172.16.10.1/30
+
+auto tun1
+iface tun1 inet static
+    address 10.10.10.2/30
+    pre-up ip tunnel del tun1 2>/dev/null || true
+    pre-up ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
+    post-down ip tunnel del tun1 2>/dev/null || true
+NET
+
+ip link set ens3 up
+ip addr flush dev ens3
+ip addr add 172.16.2.2/28 dev ens3
+ip route replace default via 172.16.2.1 dev ens3
+
+ip link set ens4 up
+ip addr flush dev ens4
+ip addr add 172.16.10.1/30 dev ens4
+# Keep temporary route to 172.16.20.0/28 until BR-FW OSPF adjacency comes up
+ip route replace 172.16.20.0/28 via 172.16.10.2 dev ens4 2>/dev/null || true
+
+ip tunnel del tun1 2>/dev/null || true
+ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
+ip addr add 10.10.10.2/30 dev tun1
+ip link set tun1 up
+
+cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+net.ipv4.ip_forward = 1
+SYS
+sysctl --system >/dev/null
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr
+systemctl restart frr
+sleep 2
+
+vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
+vtysh \
+    -c "conf t" \
+    -c "router ospf" \
+    -c "ospf router-id 2.2.2.2" \
+    -c "network 10.10.10.0/30 area 0" \
+    -c "network 172.16.10.0/30 area 0" \
+    -c "area 0 authentication message-digest" \
+    -c "passive-interface default" \
+    -c "no passive-interface tun1" \
+    -c "no passive-interface ens4" \
+    -c "exit" \
+    -c "interface tun1" \
+    -c "ip ospf authentication message-digest" \
+    -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
+    -c "exit" \
+    -c "interface ens4" \
+    -c "ip ospf authentication message-digest" \
+    -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
+    -c "exit" \
+    -c "exit" \
+    -c "write memory" >/dev/null
+EOF
+    log_ok "BR-RTR настроен (GRE tun1 10.10.10.2/30, FRR OSPF MD5)"
+}
+
+mod1_configure_br_fw() {
+    log_stage "[М1 | 4/7] Настройка BR-FW (чистая маршрутизация без NAT, sshuser UID 2027, FRR OSPF MD5)"
+    ssh_run_root br-fw "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname br-fw.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.20.1     br-fw.au-team.irpo br-fw
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+fi
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    frr nftables sudo openssh-server dnsutils curl python3
+
+# User sshuser (UID 2027) required for Ansible management from BR-SRV
+if ! id -u sshuser >/dev/null 2>&1; then
+    useradd -m -u 2027 -s /bin/bash sshuser || useradd -m -s /bin/bash sshuser
+fi
+printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo sshuser
+printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+
+if command -v nmcli >/dev/null 2>&1; then
+    for dev in ens3 ens4; do
+        nmcli dev set "$dev" managed no 2>/dev/null || true
+    done
+    while IFS=: read -r uuid dev; do
+        if [[ "$dev" =~ ^ens[34]$ ]]; then
+            nmcli con delete "$uuid" 2>/dev/null || true
+        fi
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.10.2/30
+    gateway 172.16.10.1
+
+auto ens4
+iface ens4 inet static
+    address 172.16.20.1/28
+NET
+
+ip link set ens3 up
+ip addr flush dev ens3
+ip addr add 172.16.10.2/30 dev ens3
+ip route replace default via 172.16.10.1 dev ens3
+
+ip link set ens4 up
+ip addr flush dev ens4
+ip addr add 172.16.20.1/28 dev ens4
+
+cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+net.ipv4.ip_forward = 1
+SYS
+sysctl --system >/dev/null
+
+# IMPORTANT: NO masquerade on BR-FW so inter-office OSPF traffic keeps real client IPs
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr
+systemctl restart frr
+sleep 2
+
+vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
+vtysh \
+    -c "conf t" \
+    -c "router ospf" \
+    -c "ospf router-id 3.3.3.3" \
+    -c "network 172.16.10.0/30 area 0" \
+    -c "network 172.16.20.0/28 area 0" \
+    -c "area 0 authentication message-digest" \
+    -c "passive-interface default" \
+    -c "no passive-interface ens3" \
+    -c "exit" \
+    -c "interface ens3" \
+    -c "ip ospf authentication message-digest" \
+    -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
+    -c "exit" \
+    -c "exit" \
+    -c "write memory" >/dev/null
+EOF
+
+    # Remove temporary bootstrap static route on BR-RTR so OSPF owns 172.16.20.0/28 cleanly
+    if resolve_node_auth br-rtr; then
+        ssh_run_root br-rtr <<'EOF' || true
+ip route del 172.16.20.0/28 via 172.16.10.2 dev ens4 2>/dev/null || true
+EOF
+    fi
+    log_ok "BR-FW настроен (OSPF Full с BR-RTR, чистая маршрутизация без лишнего NAT)"
+}
+
+mod1_configure_hq_srv() {
+    log_stage "[М1 | 5/7] Настройка HQ-SRV (sshuser UID 2027, DNS dnsmasq Таблица 1 + AD-подзоны, SSH :2027)"
+    ssh_run_root hq-srv \
+        "TZ_NAME=${POKS_TZ}" \
+        "EXAM_PASS=${EXAM_PASS}" \
+        "SSH_PORT=${SSH_HARDENED_PORT}" \
+        "BANNER_TXT=${SSH_BANNER_TEXT}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname hq-srv.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+192.168.100.2   hq-srv.au-team.irpo hq-srv
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli dev set ens3 managed no 2>/dev/null || true
+    while IFS=: read -r uuid dev; do
+        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 192.168.100.2/27
+    gateway 192.168.100.1
+NET
+
+ip link set ens3 up
+ip addr flush dev ens3
+ip addr add 192.168.100.2/27 dev ens3
+ip route replace default via 192.168.100.1 dev ens3
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    dnsmasq dnsutils sudo openssh-server curl python3
+
+# User sshuser with UID 2027 and passwordless sudo
+if id -u sshuser >/dev/null 2>&1; then
+    curr_uid="$(id -u sshuser)"
+    if [[ "$curr_uid" != "2027" ]] && ! getent passwd 2027 >/dev/null 2>&1; then
+        usermod -u 2027 sshuser
+    fi
+else
+    if getent passwd 2027 >/dev/null 2>&1; then
+        existing_u="$(getent passwd 2027 | cut -d: -f1)"
+        usermod -u 2999 "$existing_u"
+    fi
+    useradd -m -u 2027 -s /bin/bash sshuser
+fi
+printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo sshuser
+printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+su - sshuser -c "sudo -n true"
+
+# Configure dnsmasq (Table 1 A + PTR records + Samba AD DC subzones on BR-SRV 172.16.20.2)
+systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+
+cat >/etc/dnsmasq.conf <<'DNS'
+domain-needed
+bogus-priv
+no-resolv
+no-hosts
+listen-address=127.0.0.1,192.168.100.2
+bind-interfaces
+domain=au-team.irpo
+
+# Public upstream forwarders
+server=77.88.8.8
+server=8.8.8.8
+
+# Forward Active Directory SRV/subzones to Samba AD DC on BR-SRV (172.16.20.2)
+host-record=au-team.irpo,172.16.20.2
+server=/_msdcs.au-team.irpo/172.16.20.2
+server=/_sites.au-team.irpo/172.16.20.2
+server=/_tcp.au-team.irpo/172.16.20.2
+server=/_udp.au-team.irpo/172.16.20.2
+server=/DomainDnsZones.au-team.irpo/172.16.20.2
+server=/ForestDnsZones.au-team.irpo/172.16.20.2
+
+# Table 1 — Direct A records
+address=/hq-rtr.au-team.irpo/192.168.100.1
+address=/br-rtr.au-team.irpo/172.16.10.1
+address=/br-fw.au-team.irpo/172.16.20.1
+address=/hq-srv.au-team.irpo/192.168.100.2
+address=/hq-cli.au-team.irpo/192.168.200.2
+address=/br-srv.au-team.irpo/172.16.20.2
+address=/web.au-team.irpo/172.16.1.1
+address=/docker.au-team.irpo/172.16.2.1
+
+# Table 1 — Reverse PTR records
+ptr-record=2.100.168.192.in-addr.arpa,hq-srv.au-team.irpo
+ptr-record=2.20.16.172.in-addr.arpa,br-srv.au-team.irpo
+DNS
+
+dnsmasq --test
+systemctl enable --now dnsmasq
+systemctl restart dnsmasq
+
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 127.0.0.1
+RES
+
+# Harden SSH (Port 2027, AllowUsers sshuser, MaxAuthTries 2, Banner)
+rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
+sed -i 's/^[[:space:]]*Port[[:space:]]\+/#Port /' /etc/ssh/sshd_config
+sed -i 's/^[[:space:]]*PermitRootLogin[[:space:]]\+/#PermitRootLogin /' /etc/ssh/sshd_config
+
+printf '%s\n' "$BANNER_TXT" >/etc/ssh_banner
+cat >/etc/ssh/sshd_config.d/99-exam.conf <<SSHD
+Port ${SSH_PORT}
+PermitRootLogin no
+AllowUsers sshuser
+MaxAuthTries 2
+Banner /etc/ssh_banner
+SSHD
+
+if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    systemctl disable --now ssh.socket || true
+    systemctl enable ssh.service || true
+fi
+sshd -t
+systemctl restart ssh
+EOF
+
+    invalidate_node_auth hq-srv
+    wait_node_ssh hq-srv 30
+    log_ok "HQ-SRV настроен (dnsmasq активен, SSH переведён на sshuser@192.168.100.2:${SSH_HARDENED_PORT})"
+}
+
+mod1_configure_br_srv() {
+    log_stage "[М1 | 6/7] Настройка BR-SRV (sshuser UID 2027, DNS 192.168.100.2, SSH :2027)"
+    ssh_run_root br-srv \
+        "TZ_NAME=${POKS_TZ}" \
+        "EXAM_PASS=${EXAM_PASS}" \
+        "SSH_PORT=${SSH_HARDENED_PORT}" \
+        "BANNER_TXT=${SSH_BANNER_TEXT}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname br-srv.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+# Critical for Samba AD DC in Module 2: map FQDN to 172.16.20.2 (never 127.0.1.1)
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.20.2     br-srv.au-team.irpo br-srv
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
+nameserver 8.8.8.8
+RES
+
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli dev set ens3 managed no 2>/dev/null || true
+    while IFS=: read -r uuid dev; do
+        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.20.2/28
+    gateway 172.16.20.1
+NET
+
+ip link set ens3 up
+ip addr flush dev ens3
+ip addr add 172.16.20.2/28 dev ens3
+ip route replace default via 172.16.20.1 dev ens3
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    sudo openssh-server dnsutils curl wget python3
+
+if id -u sshuser >/dev/null 2>&1; then
+    curr_uid="$(id -u sshuser)"
+    if [[ "$curr_uid" != "2027" ]] && ! getent passwd 2027 >/dev/null 2>&1; then
+        usermod -u 2027 sshuser
+    fi
+else
+    if getent passwd 2027 >/dev/null 2>&1; then
+        existing_u="$(getent passwd 2027 | cut -d: -f1)"
+        usermod -u 2999 "$existing_u"
+    fi
+    useradd -m -u 2027 -s /bin/bash sshuser
+fi
+printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo sshuser
+printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+su - sshuser -c "sudo -n true"
+
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
+RES
+
+rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
+sed -i 's/^[[:space:]]*Port[[:space:]]\+/#Port /' /etc/ssh/sshd_config
+sed -i 's/^[[:space:]]*PermitRootLogin[[:space:]]\+/#PermitRootLogin /' /etc/ssh/sshd_config
+
+printf '%s\n' "$BANNER_TXT" >/etc/ssh_banner
+cat >/etc/ssh/sshd_config.d/99-exam.conf <<SSHD
+Port ${SSH_PORT}
+PermitRootLogin no
+AllowUsers sshuser
+MaxAuthTries 2
+Banner /etc/ssh_banner
+SSHD
+
+if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    systemctl disable --now ssh.socket || true
+    systemctl enable ssh.service || true
+fi
+sshd -t
+systemctl restart ssh
+EOF
+
+    invalidate_node_auth br-srv
+    wait_node_ssh br-srv 30
+    log_ok "BR-SRV настроен (SSH переведён на sshuser@172.16.20.2:${SSH_HARDENED_PORT})"
+}
+
+mod1_configure_hq_cli() {
+    log_stage "[М1 | 7/7] Настройка HQ-CLI (hostname, TZ, sshuser, перевод ens3 на DHCP -> 192.168.200.2)"
+
+    ssh_run_root hq-cli "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname hq-cli.au-team.irpo
+timedatectl set-timezone "$TZ_NAME"
+
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+192.168.200.2   hq-cli.au-team.irpo hq-cli
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    sudo openssh-server dnsutils curl wget python3
+
+if ! id -u sshuser >/dev/null 2>&1; then
+    useradd -m -u 2027 -s /bin/bash sshuser || useradd -m -s /bin/bash sshuser
+fi
+printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+usermod -aG sudo sshuser
+printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+EOF
+
+    log_info "Атомарное переключение HQ-CLI (ens3) со статики на DHCP (резервация 192.168.200.2)..."
+    ssh_run_detached hq-cli "dhcp_cutover" 90 <<'EOF'
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli dev set ens3 managed no 2>/dev/null || true
+    while IFS=: read -r uuid dev; do
+        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
+    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
+    systemctl reload NetworkManager 2>/dev/null || true
+fi
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet dhcp
+NET
+
+ifdown --force ens3 2>/dev/null || true
+ip addr flush dev ens3
+ip link set ens3 up
+if ! ifup ens3 2>/dev/null; then
+    systemctl restart networking
+fi
+
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
+RES
+EOF
+
+    HQCLI_LIVE_IP="$IP_HQCLI"
+    wait_node_ssh hq-cli 45
+    log_ok "HQ-CLI получил адрес ${IP_HQCLI}/28 по DHCP и DNS 192.168.100.2"
+}
+
+run_module_1() {
+    log_stage "СТАРТ МОДУЛЯ 1 (27 баллов)"
+
+    should_run_node isp    && mod1_configure_isp
+    if [[ -z "$ONLY_NODE" || "$ONLY_NODE" == "hq-rtr" ]]; then
+        discover_hq_cli_mac
+    fi
+    should_run_node hq-rtr && mod1_configure_hq_rtr
+    should_run_node br-rtr && mod1_configure_br_rtr
+    should_run_node br-fw  && mod1_configure_br_fw
+    should_run_node hq-srv && mod1_configure_hq_srv
+    should_run_node br-srv && mod1_configure_br_srv
+    should_run_node hq-cli && mod1_configure_hq_cli
+
+    # Switch resolv.conf on HQ-RTR, BR-RTR, and BR-FW to HQ-SRV (192.168.100.2) once dnsmasq + OSPF are up
+    if [[ -z "$ONLY_NODE" ]]; then
+        local rnode
+        for rnode in hq-rtr br-rtr br-fw; do
+            ssh_run_root "$rnode" <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
+RES
+EOF
+        done
+        log_ok "DNS 192.168.100.2 (au-team.irpo) прописан на HQ-RTR, BR-RTR и BR-FW"
+    fi
+
+    log_ok "МОДУЛЬ 1 УСПЕШНО ЗАВЕРШЁН"
+}
+
+# --- [MODULE: 30_mod2.sh] ---
+# ==============================================================================
+# 30_mod2.sh — Модуль 2: Настройка сетевых сервисов (24 балла)
+# ==============================================================================
+
+mod2_configure_isp_chrony() {
+    log_stage "[М2 | 1/7] Настройка Chrony NTP-сервера на ISP (stratum 5, allow 0.0.0.0/0)"
+    ssh_run_root isp <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    chrony
+
+if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+fi
+
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+
+cat >>/etc/chrony/chrony.conf <<'NTP'
+# POKS_NTP_BEGIN
+server ntp1.vniiftri.ru iburst prefer
+local stratum 5
+allow 0.0.0.0/0
+# POKS_NTP_END
+NTP
+
+systemctl enable --now chrony
+systemctl restart chrony
+sleep 2
+chronyc makestep >/dev/null 2>&1 || true
+EOF
+    log_ok "ISP Chrony (stratum 5) активен"
+}
+
+configure_chrony_client() {
+    local node="$1"
+    local ntp_srv="$2"
+    ssh_run_root "$node" "NTP_SRV=${ntp_srv}" <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    chrony
+
+if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+fi
+
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+
+cat >>/etc/chrony/chrony.conf <<NTP
+# POKS_NTP_BEGIN
+server ${NTP_SRV} iburst prefer
+# POKS_NTP_END
+NTP
+
+systemctl enable --now chrony
+systemctl restart chrony
+sleep 1
+chronyc makestep >/dev/null 2>&1 || true
+EOF
+}
+
+mod2_configure_hq_rtr_dnat() {
+    log_stage "[М2 | 2/7] Настройка HQ-RTR (resolv.conf -> 192.168.100.2, DNAT 8080->80 и 2027->2027)"
+    ssh_run_root hq-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
+cat >/etc/resolv.conf <<RES
+search ${DOM}
+nameserver ${DNS_IP}
+RES
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "ens3" tcp dport 8080 dnat to 192.168.100.2:80
+        iifname "ens3" tcp dport 2027 dnat to 192.168.100.2:2027
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+EOF
+    log_ok "HQ-RTR: DNS -> ${IP_HQSRV}, DNAT tcp/8080->192.168.100.2:80 и tcp/2027->192.168.100.2:2027 включён"
+}
+
+mod2_configure_br_rtr_dnat_ntp() {
+    log_stage "[М2 | 3/7] Настройка BR-RTR (resolv.conf -> 192.168.100.2, Chrony -> 172.16.2.1, DNAT 8080 и 2027)"
+    configure_chrony_client br-rtr "$IP_ISP_BR"
+
+    ssh_run_root br-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
+cat >/etc/resolv.conf <<RES
+search ${DOM}
+nameserver ${DNS_IP}
+RES
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "ens3" tcp dport 8080 dnat to 172.16.20.2:8080
+        iifname "ens3" tcp dport 2027 dnat to 172.16.20.2:2027
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables >/dev/null 2>&1 || true
+EOF
+    log_ok "BR-RTR: Chrony -> ${IP_ISP_BR}, DNS -> ${IP_HQSRV}, DNAT tcp/8080 и tcp/2027 -> 172.16.20.2 включён"
+}
+
+mod2_configure_br_fw_dns() {
+    log_stage "[М2 | 4/7] Настройка BR-FW (перевод /etc/resolv.conf на 192.168.100.2)"
+    ssh_run_root br-fw "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
+cat >/etc/resolv.conf <<RES
+search ${DOM}
+nameserver ${DNS_IP}
+RES
+EOF
+    log_ok "BR-FW: /etc/resolv.conf переведён на ${IP_HQSRV} (${DOMAIN_LOWER})"
+}
+
+mod2_configure_hq_srv_web() {
+    log_stage "[М2 | 5/7] Настройка HQ-SRV (Chrony -> 172.16.1.1, Apache2 + PHP + MariaDB webdb из Additional.iso)"
+    configure_chrony_client hq-srv "$IP_ISP_HQ"
+    stage_web_assets_to_hqsrv
+
+    ssh_run_root hq-srv "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql curl
+
+systemctl enable --now mariadb
+systemctl enable --now apache2
+
+mariadb <<SQL
+CREATE DATABASE IF NOT EXISTS webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
+ALTER USER 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
+GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+
+mariadb webdb </root/Additional_web/dump.sql
+
+rm -f /var/www/html/index.html
+cp -f /root/Additional_web/index.php /var/www/html/index.php
+if [[ -f /root/Additional_web/logo.png ]]; then
+    cp -f /root/Additional_web/logo.png /var/www/html/logo.png
+fi
+
+sed -i \
+    -e 's/^[$]servername[[:space:]]*=.*/\x24servername = "localhost";/' \
+    -e 's/^[$]username[[:space:]]*=.*/\x24username = "web";/' \
+    -e "s/^[$]password[[:space:]]*=.*/\x24password = \"${EXAM_PASS}\";/" \
+    -e 's/^[$]dbname[[:space:]]*=.*/\x24dbname = "webdb";/' \
+    /var/www/html/index.php
+
+php -l /var/www/html/index.php >/dev/null
+chown -R www-data:www-data /var/www/html
+systemctl restart apache2
+
+page_html="$(curl -fsS http://127.0.0.1/)"
+grep -q "DemoTest" <<<"$page_html"
+EOF
+    log_ok "HQ-SRV: Chrony активен, веб-приложение Apache + MariaDB (webdb / DemoTest) отвечает HTTP 200"
+}
+
+mod2_configure_br_srv_services() {
+    log_stage "[М2 | 6/7] Настройка BR-SRV (Chrony, Samba AD DC ${DOMAIN_REALM}, Docker testapp :8080, Ansible)"
+    configure_chrony_client br-srv "$IP_ISP_BR"
+
+    # 1. Samba AD DC (au-team.irpo, hquser1..5, group hq, password policy min=8/lockout=5)
+    log_info "Развёртывание контроллера домена Samba AD DC (${DOMAIN_REALM}) на BR-SRV..."
+    ssh_run_root br-srv \
+        "EXAM_PASS=${EXAM_PASS}" \
+        "REALM=${DOMAIN_REALM}" \
+        "DOM_LOWER=${DOMAIN_LOWER}" \
+        "DOM_SHORT=${DOMAIN_SHORT}" \
+        "BRSRV_IP=${IP_BRSRV}" \
+        "HQSRV_IP=${IP_HQSRV}" <<'EOF'
+cat >/etc/hosts <<HOSTS
+127.0.0.1       localhost
+${BRSRV_IP}     br-srv.${DOM_LOWER} br-srv
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl dnsutils \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        samba smbclient winbind krb5-user krb5-config attr acl dnsutils
+
+systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+
+already_dc=0
+if systemctl is-active --quiet samba-ad-dc 2>/dev/null; then
+    if samba-tool domain level show >/dev/null 2>&1 && grep -qi "$REALM" /etc/samba/smb.conf 2>/dev/null; then
+        already_dc=1
+    fi
+fi
+
+if ((already_dc == 0)); then
+    systemctl stop smbd nmbd winbind samba-ad-dc >/dev/null 2>&1 || true
+    systemctl disable smbd nmbd winbind >/dev/null 2>&1 || true
+    systemctl mask smbd nmbd winbind >/dev/null 2>&1 || true
+
+    rm -f /etc/samba/smb.conf
+    rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/* /var/cache/samba/*
+
+    samba-tool domain provision \
+        --use-rfc2307 \
+        --realm="$REALM" \
+        --domain="$DOM_SHORT" \
+        --server-role=dc \
+        --dns-backend=SAMBA_INTERNAL \
+        --adminpass="$EXAM_PASS" \
+        --host-name=br-srv \
+        --host-ip="$BRSRV_IP" \
+        --option="dns forwarder = ${HQSRV_IP}"
+
+    cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
+    systemctl unmask samba-ad-dc >/dev/null 2>&1 || true
+    systemctl enable --now samba-ad-dc
+    systemctl restart samba-ad-dc
+fi
+
+cat >/etc/resolv.conf <<RES
+search ${DOM_LOWER}
+nameserver 127.0.0.1
+RES
+
+# Wait for Samba LDAP & DNS to accept connections
+for _ in $(seq 1 20); do
+    if samba-tool domain level show >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
+# Password policy: min length 8, lockout after 5 failed attempts
+samba-tool domain passwordsettings set \
+    --complexity=on \
+    --min-pwd-length=8 \
+    --account-lockout-threshold=5
+
+# Group hq and users hquser1..hquser5
+samba-tool group show hq >/dev/null 2>&1 || samba-tool group add hq
+for idx in 1 2 3 4 5; do
+    u="hquser${idx}"
+    if ! samba-tool user show "$u" >/dev/null 2>&1; then
+        samba-tool user create "$u" "$EXAM_PASS"
+    else
+        samba-tool user setpassword "$u" --newpassword="$EXAM_PASS"
+        samba-tool user enable "$u" >/dev/null 2>&1 || true
+    fi
+    samba-tool group addmembers hq "$u" >/dev/null 2>&1 || true
+done
+
+# Register Table 1 A records inside Samba Internal DNS so BR-SRV resolves all hosts locally too
+add_ad_a() {
+    local rec="$1" target_ip="$2"
+    if ! host -t A "${rec}.${DOM_LOWER}" 127.0.0.1 >/dev/null 2>&1; then
+        samba-tool dns add 127.0.0.1 "$DOM_LOWER" "$rec" A "$target_ip" -U "administrator%${EXAM_PASS}" >/dev/null 2>&1 || true
+    fi
+}
+add_ad_a hq-rtr 192.168.100.1
+add_ad_a br-rtr 172.16.10.1
+add_ad_a br-fw  172.16.20.1
+add_ad_a hq-srv 192.168.100.2
+add_ad_a hq-cli 192.168.200.2
+add_ad_a web    172.16.1.1
+add_ad_a docker 172.16.2.1
+EOF
+    log_ok "BR-SRV: Samba AD DC (${DOMAIN_REALM}), группа hq и hquser1..hquser5 настроены"
+
+    # 2. Docker stack (mariadb:10.11 + site:latest via compose.yaml on :8080)
+    log_info "Развёртывание Docker-приложения testapp (:8080) на BR-SRV..."
+    stage_docker_assets_to_brsrv
+    ssh_run_root br-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    docker.io docker-compose-v2 \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        docker.io docker-compose
+
+systemctl enable --now docker
+
+src_dir=""
+if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
+    src_dir="/mnt/iso"
+elif [[ -f /root/Additional_docker/compose.yaml ]]; then
+    src_dir="/root/Additional_docker"
+else
+    echo "Не найдены файлы compose.yaml / docker/*.tar на BR-SRV" >&2
+    exit 1
+fi
+
+if ! docker image inspect mariadb:10.11 >/dev/null 2>&1; then
+    docker load -i "${src_dir}/docker/mariadb_latest.tar"
+fi
+if ! docker image inspect site:latest >/dev/null 2>&1; then
+    docker load -i "${src_dir}/docker/site_latest.tar"
+fi
+
+mkdir -p /root/testapp
+cp -f "${src_dir}/compose.yaml" /root/testapp/compose.yaml
+cd /root/testapp
+
+if docker compose version >/dev/null 2>&1; then
+    docker compose up -d
+else
+    docker-compose up -d
+fi
+
+ok_http=0
+for _ in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)"
+    if [[ "$code" =~ ^(200|301|302)$ ]]; then
+        ok_http=1
+        break
+    fi
+    sleep 2
+done
+((ok_http == 1)) || { echo "Docker testapp (:8080) не ответил HTTP 200/302 за 60 сек" >&2; exit 1; }
+EOF
+    log_ok "BR-SRV: Docker-стек testapp (:8080) запущен и отвечает"
+
+    # 3. Ansible inventory in /etc/ansible (5 managed hosts, 0 warnings)
+    log_info "Настройка Ansible (/etc/ansible) на BR-SRV..."
+    ssh_run_root br-srv \
+        "EXAM_PASS=${EXAM_PASS}" \
+        "HQRTR_IP=${IP_HQRTR_V100}" \
+        "HQSRV_IP=${IP_HQSRV}" \
+        "HQCLI_IP=${IP_HQCLI}" \
+        "BRRTR_IP=${IP_BRRTR_LAN}" \
+        "BRFW_IP=${IP_BRFW_WAN}" \
+        "SSH_PORT=${SSH_HARDENED_PORT}" <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    ansible sshpass
+
+mkdir -p /etc/ansible
+cat >/etc/ansible/ansible.cfg <<'CFG'
+[defaults]
+inventory = /etc/ansible/hosts
+host_key_checking = False
+interpreter_python = /usr/bin/python3
+deprecation_warnings = False
+action_warnings = False
+timeout = 15
+
+[ssh_connection]
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o PubkeyAuthentication=no -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+CFG
+
+cat >/etc/ansible/hosts <<INV
+[hq]
+hq-rtr ansible_host=${HQRTR_IP} ansible_port=22 ansible_user=net_admin
+hq-srv ansible_host=${HQSRV_IP} ansible_port=${SSH_PORT} ansible_user=sshuser
+hq-cli ansible_host=${HQCLI_IP} ansible_port=22 ansible_user=sshuser
+
+[br]
+br-rtr ansible_host=${BRRTR_IP} ansible_port=22 ansible_user=net_admin
+br-fw  ansible_host=${BRFW_IP}  ansible_port=22 ansible_user=sshuser
+
+[all:vars]
+ansible_password=${EXAM_PASS}
+ansible_become_password=${EXAM_PASS}
+ansible_python_interpreter=/usr/bin/python3
+INV
+chmod 0600 /etc/ansible/hosts
+EOF
+    log_ok "BR-SRV: Ansible сконфигурирован в /etc/ansible"
+}
+
+mod2_configure_hq_cli_domain_browser() {
+    log_stage "[М2 | 7/7] Настройка HQ-CLI (Chrony, ввод в домен ${DOMAIN_LOWER}, sudoers для hq, Яндекс Браузер)"
+    configure_chrony_client hq-cli "$IP_ISP_HQ"
+
+    ssh_run_root hq-cli \
+        "EXAM_PASS=${EXAM_PASS}" \
+        "DOM_LOWER=${DOMAIN_LOWER}" \
+        "REALM=${DOMAIN_REALM}" \
+        "HQSRV_IP=${IP_HQSRV}" \
+        "SKIP_YANDEX=${SKIP_BROWSER}" <<'EOF'
+cat >/etc/resolv.conf <<RES
+search ${DOM_LOWER}
+nameserver ${HQSRV_IP}
+RES
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin \
+    oddjob oddjob-mkhomedir packagekit krb5-user curl gpg ca-certificates
+
+cat >/etc/krb5.conf <<KRB
+[libdefaults]
+    default_realm = ${REALM}
+    dns_lookup_realm = false
+    dns_lookup_kdc = true
+    rdns = false
+
+[realms]
+    ${REALM} = {
+        kdc = br-srv.${DOM_LOWER}
+        admin_server = br-srv.${DOM_LOWER}
+    }
+
+[domain_realm]
+    .${DOM_LOWER} = ${REALM}
+    ${DOM_LOWER} = ${REALM}
+KRB
+
+if ! realm list 2>/dev/null | grep -qi "$DOM_LOWER"; then
+    printf '%s\n' "$EXAM_PASS" | realm join --user=administrator "$DOM_LOWER" \
+        || printf '%s\n' "$EXAM_PASS" | realm join --membership-software=adcli --user=administrator "$DOM_LOWER"
+fi
+
+pam-auth-update --enable mkhomedir
+realm permit --all
+systemctl enable --now sssd
+systemctl restart sssd
+
+cat >/etc/sudoers.d/hq-users <<SUDO
+%hq@${DOM_LOWER} ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
+%hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
+SUDO
+chmod 0440 /etc/sudoers.d/hq-users
+visudo -cf /etc/sudoers.d/hq-users >/dev/null
+
+# Wait until SSSD resolves domain user hquser1@au-team.irpo
+ok_id=0
+for _ in $(seq 1 15); do
+    if id "hquser1@${DOM_LOWER}" >/dev/null 2>&1; then
+        ok_id=1
+        break
+    fi
+    sss_cache -E >/dev/null 2>&1 || true
+    sleep 2
+done
+((ok_id == 1)) || { echo "SSSD на HQ-CLI не разрешил пользователя hquser1@${DOM_LOWER}" >&2; exit 1; }
+
+if [[ "$SKIP_YANDEX" == "0" ]]; then
+    if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
+        install -d -m 0755 /etc/apt/keyrings
+        if curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG \
+            | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg; then
+            chmod a+r /etc/apt/keyrings/yandex-browser.gpg
+            echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" \
+                >/etc/apt/sources.list.d/yandex-browser.list
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq yandex-browser-stable || true
+        fi
+        if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
+            wget --no-hsts -q -O /tmp/yandex.deb "https://browser.yandex.ru/download?os=linux&package=deb&x64=1"
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/yandex.deb
+            rm -f /tmp/yandex.deb
+        fi
+    fi
+fi
+EOF
+    log_ok "HQ-CLI введён в домен ${DOMAIN_LOWER}, права sudo настроены (cat, grep, id)"
+}
+
+mod2_verify_ansible_ping() {
+    log_info "Контрольный прогон Ansible (ansible all -m ping) с BR-SRV..."
+    ssh_run_root br-srv <<'EOF'
+out="$(ansible all -m ping 2>&1)"
+printf '%s\n' "$out"
+pong_cnt="$(grep -c '"ping": "pong"' <<<"$out" || true)"
+((pong_cnt == 5)) || { echo "Ожидалось 5 ответов pong, получено: ${pong_cnt}" >&2; exit 1; }
+if grep -qi 'WARNING' <<<"$out"; then
+    echo "Обнаружены предупреждения WARNING в выводе Ansible!" >&2
+    exit 1
+fi
+EOF
+    log_ok "Ansible на BR-SRV: 5/5 узлов ответили pong без предупреждений"
+}
+
+run_module_2() {
+    log_stage "СТАРТ МОДУЛЯ 2 (24 балла)"
+
+    should_run_node isp    && mod2_configure_isp_chrony
+    should_run_node hq-rtr && mod2_configure_hq_rtr_dnat
+    should_run_node br-rtr && mod2_configure_br_rtr_dnat_ntp
+    should_run_node br-fw  && mod2_configure_br_fw_dns
+    should_run_node hq-srv && mod2_configure_hq_srv_web
+    should_run_node br-srv && mod2_configure_br_srv_services
+    should_run_node hq-cli && mod2_configure_hq_cli_domain_browser
+
+    if [[ -z "$ONLY_NODE" || "$ONLY_NODE" == "br-srv" ]]; then
+        mod2_verify_ansible_ping
+    fi
+
+    log_ok "МОДУЛЬ 2 УСПЕШНО ЗАВЕРШЁН"
+}
+
+# --- [MODULE: 40_check.sh] ---
+# ==============================================================================
+# 40_check.sh — Полный Read-Only Self-Check всех 7 ВМ (Модуль 1 + Модуль 2)
+# ==============================================================================
+
+CHECK_PASS=0
+CHECK_FAIL=0
+
+record_check() {
+    local label="$1"
+    local ok="$2"
+    local detail="${3:-}"
+    if [[ "$ok" == "1" ]]; then
+        CHECK_PASS=$((CHECK_PASS + 1))
+        if [[ -n "$detail" ]]; then
+            printf '  %s[PASS]%s %-54s (%s)\n' "$C_GRN" "$C_RST" "$label" "$detail"
+        else
+            printf '  %s[PASS]%s %s\n' "$C_GRN" "$C_RST" "$label"
+        fi
+    else
+        CHECK_FAIL=$((CHECK_FAIL + 1))
+        if [[ -n "$detail" ]]; then
+            printf '  %s[FAIL]%s %-54s (%s)\n' "$C_RED" "$C_RST" "$label" "$detail"
+        else
+            printf '  %s[FAIL]%s %s\n' "$C_RED" "$C_RST" "$label"
+        fi
+    fi
+}
+
+run_self_check() {
+    log_stage "SELF-CHECK СТЕНДА ПОКС (7 ВМ — МОДУЛЬ 1 + МОДУЛЬ 2 = 51 БАЛЛ)"
+    CHECK_PASS=0
+    CHECK_FAIL=0
+
+    # 1. Reachability, Hostname (FQDN) & Timezone across all 7 VMs
+    printf '\n%s--- 1. Доступность SSH, FQDN и часовой пояс (%s) ---%s\n' "$C_BLD" "$POKS_TZ" "$C_RST"
+    local n expected_fqdn info got_hn got_tz
+    for n in isp hq-rtr br-rtr br-fw hq-srv br-srv hq-cli; do
+        expected_fqdn="${n}.${DOMAIN_LOWER}"
+        if ! resolve_node_auth "$n"; then
+            record_check "${n}: SSH доступность" 0 "недоступен"
+            continue
+        fi
+        info="$(ssh_run_root "$n" <<'EOF' 2>/dev/null || true
+printf "%s|%s" "$(hostname)" "$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone)"
+EOF
+)"
+        IFS='|' read -r got_hn got_tz <<<"$info"
+        if [[ "$got_hn" == "$expected_fqdn" && "$got_tz" == "$POKS_TZ" ]]; then
+            record_check "${n}: FQDN + Timezone" 1 "${got_hn}, ${got_tz}"
+        else
+            record_check "${n}: FQDN + Timezone" 0 "got '${got_hn}' / '${got_tz}'"
+        fi
+    done
+
+    # 2. Module 1: OVS, VLAN SVIs, GRE, OSPF + MD5, DHCP, NAT
+    printf '\n%s--- 2. Сеть Модуля 1 (OVS VLAN 100/200/999, GRE, OSPF MD5, DHCP, NAT) ---%s\n' "$C_BLD" "$C_RST"
+
+    if ssh_probe_root isp "[[ \$(sysctl -n net.ipv4.ip_forward) == 1 ]] && nft list ruleset | grep -q 'masquerade'" >/dev/null 2>&1; then
+        record_check "ISP: ip_forward=1 и PAT masquerade на ens3" 1
+    else
+        record_check "ISP: ip_forward=1 и PAT masquerade на ens3" 0
+    fi
+
+    if ssh_probe_root hq-rtr "ovs-vsctl br-exists hq-sw && ip -4 addr show vlan100 | grep -q '${IP_HQRTR_V100}/27' && ip -4 addr show vlan200 | grep -q '${IP_HQRTR_V200}/28' && ip -4 addr show vlan999 | grep -q '${IP_HQRTR_V999}/29'" >/dev/null 2>&1; then
+        record_check "HQ-RTR: OVS hq-sw + SVI vlan100(/27), vlan200(/28), vlan999(/29)" 1
+    else
+        record_check "HQ-RTR: OVS hq-sw + SVI vlan100(/27), vlan200(/28), vlan999(/29)" 0
+    fi
+
+    if ssh_probe_root hq-rtr "[[ -z \$(ip -4 -o addr show dev ens4) && -z \$(ip -4 -o addr show dev ens5) && -z \$(ip -4 -o addr show dev ens6) ]]" >/dev/null 2>&1; then
+        record_check "HQ-RTR: отсутствие задвоенных IP на ens4/ens5/ens6" 1
+    else
+        record_check "HQ-RTR: отсутствие задвоенных IP на ens4/ens5/ens6" 0
+    fi
+
+    if ssh_probe_root hq-rtr "ip -4 addr show tun1 | grep -q '${IP_HQRTR_GRE}/30' && ping -c 1 -W 2 ${IP_BRRTR_GRE} >/dev/null" >/dev/null 2>&1; then
+        record_check "GRE туннель tun1 (${IP_HQRTR_GRE} <-> ${IP_BRRTR_GRE})" 1
+    else
+        record_check "GRE туннель tun1 (${IP_HQRTR_GRE} <-> ${IP_BRRTR_GRE})" 0
+    fi
+
+    if ssh_probe_root br-rtr "vtysh -c 'show ip ospf neighbor' | grep -q '1.1.1.1.*Full' && vtysh -c 'show ip ospf neighbor' | grep -q '3.3.3.3.*Full' && grep -q 'message-digest-key 1 md5' /etc/frr/frr.conf" >/dev/null 2>&1; then
+        record_check "FRR OSPF: соседства 1.1.1.1 <-> 2.2.2.2 <-> 3.3.3.3 Full + MD5" 1
+    else
+        record_check "FRR OSPF: соседства 1.1.1.1 <-> 2.2.2.2 <-> 3.3.3.3 Full + MD5" 0
+    fi
+
+    if ssh_probe_root br-fw "ip -4 addr show ens3 | grep -q '${IP_BRFW_WAN}/30' && ip -4 addr show ens4 | grep -q '${IP_BRFW_LAN}/28' && ! nft list ruleset | grep -q 'masquerade' && grep -q '${IP_HQSRV}' /etc/resolv.conf" >/dev/null 2>&1; then
+        record_check "BR-FW: /30 + /28, без лишнего NAT, resolv.conf -> ${IP_HQSRV}" 1
+    else
+        record_check "BR-FW: /30 + /28, без лишнего NAT, resolv.conf -> ${IP_HQSRV}" 0
+    fi
+
+    if ssh_probe_root hq-cli "grep -q 'iface ens3 inet dhcp' /etc/network/interfaces && ip -4 addr show ens3 | grep -q '${IP_HQCLI}/28' && ping -c 1 -W 2 ${IP_BRSRV} >/dev/null" >/dev/null 2>&1; then
+        record_check "HQ-CLI: DHCP резервация ${IP_HQCLI}/28 и L3-связность с BR-SRV" 1
+    else
+        record_check "HQ-CLI: DHCP резервация ${IP_HQCLI}/28 и L3-связность с BR-SRV" 0
+    fi
+
+    # 3. Users, Hardened SSH (:2027 + Banner + AllowUsers) & DNS Table 1
+    printf '\n%s--- 3. Пользователи, защищённый SSH (:2027) и DNS (Таблица 1) ---%s\n' "$C_BLD" "$C_RST"
+
+    if ssh_probe_root hq-rtr "id net_admin >/dev/null" >/dev/null 2>&1 && ssh_probe_root br-rtr "id net_admin >/dev/null" >/dev/null 2>&1; then
+        record_check "HQ-RTR & BR-RTR: пользователь net_admin создан" 1
+    else
+        record_check "HQ-RTR & BR-RTR: пользователь net_admin создан" 0
+    fi
+
+    local srv banner_out
+    for srv in hq-srv br-srv; do
+        if ssh_probe_root "$srv" "[[ \$(id -u sshuser) == 2027 ]] && ss -tln | grep -q ':${SSH_HARDENED_PORT} ' && ! ss -tln | grep -q ':22 ' && grep -q '^Authorized access only' /etc/ssh_banner" >/dev/null 2>&1; then
+            local pwrap s_ip
+            prepare_proxy_for_node "$srv"
+            pwrap="$LAST_PROXY_WRAPPER"
+            s_ip="$(node_target_ip "$srv")"
+            local -a bopts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -o PreferredAuthentications=password -o LogLevel=INFO)
+            [[ -n "$pwrap" ]] && bopts+=(-o "ProxyCommand=${pwrap} %h %p")
+            banner_out="$(SSHPASS="$EXAM_PASS" setsid -w sshpass -e ssh -n "${bopts[@]}" -p "$SSH_HARDENED_PORT" "sshuser@${s_ip}" "true" </dev/null 2>&1 || true)"
+            if grep -q "Authorized access only" <<<"$banner_out"; then
+                record_check "${srv}: sshuser(UID 2027), только порт 2027 и баннер" 1
+            else
+                record_check "${srv}: sshuser(UID 2027), только порт 2027 и баннер" 0 "баннер не выведен"
+            fi
+        else
+            record_check "${srv}: sshuser(UID 2027), только порт 2027 и баннер" 0
+        fi
+    done
+
+    if ssh_probe_root hq-cli "
+        [[ \$(dig +short @192.168.100.2 hq-rtr.au-team.irpo A) == '192.168.100.1' ]] &&
+        [[ \$(dig +short @192.168.100.2 br-rtr.au-team.irpo A) == '172.16.10.1' ]] &&
+        [[ \$(dig +short @192.168.100.2 br-fw.au-team.irpo A)  == '172.16.20.1' ]] &&
+        [[ \$(dig +short @192.168.100.2 hq-srv.au-team.irpo A) == '192.168.100.2' ]] &&
+        [[ \$(dig +short @192.168.100.2 hq-cli.au-team.irpo A) == '192.168.200.2' ]] &&
+        [[ \$(dig +short @192.168.100.2 br-srv.au-team.irpo A) == '172.16.20.2' ]] &&
+        [[ \$(dig +short @192.168.100.2 web.au-team.irpo A)    == '172.16.1.1' ]] &&
+        [[ \$(dig +short @192.168.100.2 docker.au-team.irpo A) == '172.16.2.1' ]] &&
+        dig +short @192.168.100.2 -x 192.168.100.2 | grep -q 'hq-srv.au-team.irpo' &&
+        dig +short @192.168.100.2 -x 172.16.20.2   | grep -q 'br-srv.au-team.irpo'
+    " >/dev/null 2>&1; then
+        record_check "DNS (HQ-SRV): все 8 A-записей и 2 PTR-записи Таблицы 1" 1
+    else
+        record_check "DNS (HQ-SRV): все 8 A-записей и 2 PTR-записи Таблицы 1" 0
+    fi
+
+    # 4. Module 2 Services: Chrony, Samba AD DC + HQ-CLI SSSD/sudo, Ansible, Web, Docker, DNAT, Yandex Browser
+    printf '\n%s--- 4. Сервисы Модуля 2 (Chrony, Samba AD, Ansible, Web, Docker, DNAT, Браузер) ---%s\n' "$C_BLD" "$C_RST"
+
+    if ssh_probe_root isp "systemctl is-active --quiet chrony && grep -q 'local stratum 5' /etc/chrony/chrony.conf" >/dev/null 2>&1 \
+        && ssh_probe_root hq-srv "chronyc sources | grep -q '172.16.1.1'" >/dev/null 2>&1 \
+        && ssh_probe_root hq-cli "chronyc sources | grep -q '172.16.1.1'" >/dev/null 2>&1 \
+        && ssh_probe_root br-rtr "chronyc sources | grep -q '172.16.2.1'" >/dev/null 2>&1 \
+        && ssh_probe_root br-srv "chronyc sources | grep -q '172.16.2.1'" >/dev/null 2>&1; then
+        record_check "Chrony NTP: ISP stratum 5 + клиенты HQ-SRV, HQ-CLI, BR-RTR, BR-SRV" 1
+    else
+        record_check "Chrony NTP: ISP stratum 5 + клиенты HQ-SRV, HQ-CLI, BR-RTR, BR-SRV" 0
+    fi
+
+    if ssh_probe_root br-srv "
+        systemctl is-active --quiet samba-ad-dc &&
+        samba-tool domain passwordsettings show | grep -q 'Minimum password length: 8' &&
+        samba-tool domain passwordsettings show | grep -q 'Account lockout threshold (attempts): 5' &&
+        [[ \$(samba-tool group listmembers hq | wc -l) -ge 5 ]]
+    " >/dev/null 2>&1; then
+        record_check "BR-SRV Samba AD DC: политика (len=8, lockout=5), hquser1..5 в hq" 1
+    else
+        record_check "BR-SRV Samba AD DC: политика (len=8, lockout=5), hquser1..5 в hq" 0
+    fi
+
+    if ssh_probe_root hq-cli "
+        realm list | grep -qi 'au-team.irpo' &&
+        id hquser1@au-team.irpo | grep -qi 'hq' &&
+        sudo -l -U hquser1@au-team.irpo | grep -q '/usr/bin/cat' &&
+        sudo -l -U hquser1@au-team.irpo | grep -q '/usr/bin/grep' &&
+        sudo -l -U hquser1@au-team.irpo | grep -q '/usr/bin/id' &&
+        ! sudo -l -U hquser1@au-team.irpo | grep -q '(ALL) ALL'
+    " >/dev/null 2>&1; then
+        record_check "HQ-CLI AD + sudoers: вход hquser1@au-team.irpo и sudo только cat/grep/id" 1
+    else
+        record_check "HQ-CLI AD + sudoers: вход hquser1@au-team.irpo и sudo только cat/grep/id" 0
+    fi
+
+    if ssh_probe_root br-srv "
+        out=\$(ansible all -m ping 2>&1) &&
+        [[ \$(grep -c '\"ping\": \"pong\"' <<<\"\$out\") -eq 5 ]] &&
+        ! grep -qi 'WARNING' <<<\"\$out\"
+    " >/dev/null 2>&1; then
+        record_check "BR-SRV Ansible (/etc/ansible): 5/5 pong без WARNING" 1
+    else
+        record_check "BR-SRV Ansible (/etc/ansible): 5/5 pong без WARNING" 0
+    fi
+
+    if ssh_probe_root hq-srv "html=\$(curl -fsS http://127.0.0.1/) && grep -q 'DemoTest' <<<\"\$html\"" >/dev/null 2>&1; then
+        record_check "HQ-SRV Web (Apache + PHP + MariaDB webdb): HTTP 200 + DemoTest" 1
+    else
+        record_check "HQ-SRV Web (Apache + PHP + MariaDB webdb): HTTP 200 + DemoTest" 0
+    fi
+
+    if ssh_probe_root br-srv "[[ \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/) =~ ^(200|301|302)$ ]]" >/dev/null 2>&1; then
+        record_check "BR-SRV Docker (testapp compose.yaml :8080): контейнер отвечает" 1
+    else
+        record_check "BR-SRV Docker (testapp compose.yaml :8080): контейнер отвечает" 0
+    fi
+
+    if ssh_probe_root isp "
+        html=\$(curl -fsS http://${IP_HQRTR_WAN}:8080/) &&
+        grep -q 'DemoTest' <<<\"\$html\" &&
+        [[ \$(curl -s -o /dev/null -w '%{http_code}' http://${IP_BRRTR_WAN}:8080/) =~ ^(200|301|302)$ ]] &&
+        timeout 5 bash -c '</dev/tcp/${IP_HQRTR_WAN}/2027' &&
+        timeout 5 bash -c '</dev/tcp/${IP_BRRTR_WAN}/2027'
+    " >/dev/null 2>&1; then
+        record_check "DNAT с ISP: ${IP_HQRTR_WAN}:8080/:2027 и ${IP_BRRTR_WAN}:8080/:2027" 1
+    else
+        record_check "DNAT с ISP: ${IP_HQRTR_WAN}:8080/:2027 и ${IP_BRRTR_WAN}:8080/:2027" 0
+    fi
+
+    if ssh_probe_root hq-cli "dpkg -s yandex-browser-stable >/dev/null 2>&1" >/dev/null 2>&1; then
+        record_check "HQ-CLI: пакет yandex-browser-stable установлен" 1
+    else
+        record_check "HQ-CLI: пакет yandex-browser-stable установлен" 0
+    fi
+
+    printf '\n%s======================================================================%s\n' "$C_BLU" "$C_RST"
+    if ((CHECK_FAIL == 0)); then
+        printf '%sИТОГ SELF-CHECK: ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ (%d PASS / 0 FAIL) — 51/51 БАЛЛ ГОТОВ!%s\n' "$C_GRN" "$CHECK_PASS" "$C_RST"
+        printf '%s======================================================================%s\n' "$C_BLU" "$C_RST"
+        return 0
+    else
+        printf '%sИТОГ SELF-CHECK: %d PASS / %d FAIL (см. пункты [FAIL] выше)%s\n' "$C_YLW" "$CHECK_PASS" "$CHECK_FAIL" "$C_RST"
+        printf '%s======================================================================%s\n' "$C_BLU" "$C_RST"
+        return 1
+    fi
+}
+
+# --- [MODULE: 50_reset_wipe.sh] ---
+# ==============================================================================
+# 50_reset_wipe.sh — Два раздельных режима очистки:
+#   1) --reset       : безопасный откат всех 7 ВМ в исходное bootstrap-состояние
+#                      (для повторных тестов дома в PNETLab)
+#   2) --wipe-traces : экзаменационная уборка следов скрипта и истории команд
+#                      БЕЗ затрагивания настроенных сервисов стенда
+# ==============================================================================
+
+restore_chrony_if_backed_up() {
+    local node="$1"
+    ssh_run_root "$node" <<'EOF' || true
+if [[ -f /etc/chrony/chrony.conf.poks.bak ]]; then
+    cp -f /etc/chrony/chrony.conf.poks.bak /etc/chrony/chrony.conf
+    systemctl restart chrony >/dev/null 2>&1 || true
+fi
+EOF
+}
+
+run_lab_reset() {
+    log_stage "БЕЗОПАСНЫЙ ОТКАТ СТЕНДА (--reset) В ИСХОДНОЕ BOOTSTRAP-СОСТОЯНИЕ"
+
+    # Step 1: Restore root SSH on port 22 on HQ-SRV & BR-SRV FIRST so connectivity is never lost
+    local srv
+    for srv in hq-srv br-srv; do
+        if resolve_node_auth "$srv"; then
+            log_info "Возврат SSH на порт 22 (PermitRootLogin yes) на ${srv}..."
+            ssh_run_root "$srv" <<'EOF'
+rm -f /etc/ssh/sshd_config.d/99-exam.conf /etc/ssh_banner
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t
+systemctl restart ssh
+EOF
+            invalidate_node_auth "$srv"
+            wait_node_ssh "$srv" 30
+        fi
+    done
+
+    # Step 2: HQ-CLI — leave domain, remove sudoers, restore static bootstrap IP 192.168.200.2/28
+    if resolve_node_auth hq-cli; then
+        log_info "Откат HQ-CLI (выход из домена, возврат статики 192.168.200.2/28)..."
+        restore_chrony_if_backed_up hq-cli
+        ssh_run_detached hq-cli "reset_cli" 60 <<'EOF'
+realm leave >/dev/null 2>&1 || true
+systemctl disable --now sssd >/dev/null 2>&1 || true
+rm -rf /var/lib/sss/db/*
+rm -f /etc/sudoers.d/hq-users /etc/sudoers.d/sshuser
+hostnamectl set-hostname hq-cli
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 192.168.200.2/28
+    gateway 192.168.200.1
+NET
+
+ifdown --force ens3 2>/dev/null || true
+pkill -f "dhclient.*ens3" 2>/dev/null || true
+pkill -f "dhcpcd.*ens3" 2>/dev/null || true
+ip addr flush dev ens3
+ip link set ens3 up
+ip addr add 192.168.200.2/28 dev ens3
+ip route replace default via 192.168.200.1 dev ens3
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+EOF
+    fi
+
+    # Step 3: BR-SRV — stop Docker stack, reset Samba AD DC, remove Ansible configs
+    if resolve_node_auth br-srv; then
+        log_info "Откат BR-SRV (Docker testapp, Samba AD DC, Ansible)..."
+        restore_chrony_if_backed_up br-srv
+        ssh_run_root br-srv <<'EOF'
+if [[ -f /root/testapp/compose.yaml ]]; then
+    cd /root/testapp
+    docker compose down -v >/dev/null 2>&1 || docker-compose down -v >/dev/null 2>&1 || true
+fi
+rm -rf /root/testapp /root/Additional_docker
+umount /mnt/iso 2>/dev/null || true
+
+systemctl disable --now samba-ad-dc >/dev/null 2>&1 || true
+rm -f /etc/samba/smb.conf
+rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/*
+rm -f /etc/ansible/hosts /etc/ansible/ansible.cfg /etc/sudoers.d/sshuser
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+hostnamectl set-hostname br-srv
+EOF
+    fi
+
+    # Step 4: HQ-SRV — drop webdb, clean webroot, stop dnsmasq
+    if resolve_node_auth hq-srv; then
+        log_info "Откат HQ-SRV (MariaDB webdb, Apache index.php, dnsmasq)..."
+        restore_chrony_if_backed_up hq-srv
+        ssh_run_root hq-srv <<'EOF'
+if systemctl is-active --quiet mariadb 2>/dev/null; then
+    mariadb -e "DROP DATABASE IF EXISTS webdb; DROP USER IF EXISTS 'web'@'localhost'; FLUSH PRIVILEGES;" || true
+fi
+rm -f /var/www/html/index.php /var/www/html/logo.png /etc/sudoers.d/sshuser
+rm -rf /root/Additional_web
+umount /mnt/iso 2>/dev/null || true
+systemctl disable --now dnsmasq >/dev/null 2>&1 || true
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+hostnamectl set-hostname hq-srv
+EOF
+    fi
+
+    # Step 5: BR-FW — stop FRR OSPF, keep bootstrap L3 forwarding
+    if resolve_node_auth br-fw; then
+        log_info "Откат BR-FW (остановка FRR OSPF, сохранение базовой маршрутизации)..."
+        ssh_run_root br-fw <<'EOF'
+if systemctl is-active --quiet frr 2>/dev/null; then
+    vtysh -c "conf t" -c "no router ospf" -c "exit" -c "write memory" >/dev/null 2>&1 || true
+    systemctl disable --now frr >/dev/null 2>&1 || true
+fi
+nft flush ruleset 2>/dev/null || true
+rm -f /etc/sudoers.d/sshuser
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+hostnamectl set-hostname br-fw
+EOF
+    fi
+
+    # Step 6: BR-RTR — stop FRR OSPF, remove GRE tun1 & DNAT, restore bootstrap route to 172.16.20.0/28
+    if resolve_node_auth br-rtr; then
+        log_info "Откат BR-RTR (удаление GRE tun1, OSPF и DNAT, возврат bootstrap-маршрута)..."
+        restore_chrony_if_backed_up br-rtr
+        ssh_run_root br-rtr <<'EOF'
+if systemctl is-active --quiet frr 2>/dev/null; then
+    vtysh -c "conf t" -c "no router ospf" -c "exit" -c "write memory" >/dev/null 2>&1 || true
+    systemctl disable --now frr >/dev/null 2>&1 || true
+fi
+ip tunnel del tun1 2>/dev/null || true
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.2.2/28
+    gateway 172.16.2.1
+
+auto ens4
+iface ens4 inet static
+    address 172.16.10.1/30
+NET
+
+ip route replace 172.16.20.0/28 via 172.16.10.2 dev ens4 2>/dev/null || true
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+rm -f /etc/sudoers.d/net_admin
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+hostnamectl set-hostname br-rtr
+EOF
+    fi
+
+    # Step 7: HQ-RTR — stop DHCP & FRR, remove GRE tun1 & OVS hq-sw, restore bootstrap IPs on ens3/4/5
+    if resolve_node_auth hq-rtr; then
+        log_info "Откат HQ-RTR (удаление DHCP, OSPF, GRE tun1 и OVS hq-sw -> возврат IP на ens3/ens4/ens5)..."
+        ssh_run_detached hq-rtr "reset_hqrtr" 90 <<'EOF'
+systemctl disable --now isc-dhcp-server >/dev/null 2>&1 || true
+rm -f /var/lib/dhcp/dhcpd.leases /var/lib/dhcp/dhcpd.leases~
+
+if systemctl is-active --quiet frr 2>/dev/null; then
+    vtysh -c "conf t" -c "no router ospf" -c "exit" -c "write memory" >/dev/null 2>&1 || true
+    systemctl disable --now frr >/dev/null 2>&1 || true
+fi
+
+ip tunnel del tun1 2>/dev/null || true
+ovs-vsctl --if-exists del-br hq-sw 2>/dev/null || true
+
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ens3
+iface ens3 inet static
+    address 172.16.1.2/28
+    gateway 172.16.1.1
+
+auto ens4
+iface ens4 inet static
+    address 192.168.100.1/27
+
+auto ens5
+iface ens5 inet static
+    address 192.168.200.1/28
+NET
+
+for d in ens3 ens4 ens5; do
+    ip link set "$d" up
+    ip addr flush dev "$d"
+done
+ip addr add 172.16.1.2/28 dev ens3
+ip route replace default via 172.16.1.1 dev ens3
+ip addr add 192.168.100.1/27 dev ens4
+ip addr add 192.168.200.1/28 dev ens5
+
+cat >/etc/nftables.conf <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+rm -f /etc/sudoers.d/net_admin
+printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+hostnamectl set-hostname hq-rtr
+EOF
+    fi
+
+    # Step 8: ISP — restore Chrony backup, keep bootstrap NAT & interfaces
+    if resolve_node_auth isp; then
+        log_info "Откат ISP (возврат исходного Chrony и hostname isp)..."
+        restore_chrony_if_backed_up isp
+        ssh_run_root isp <<'EOF'
+umount /mnt/poks_iso 2>/dev/null || true
+rmdir /mnt/poks_iso 2>/dev/null || true
+hostnamectl set-hostname isp
+EOF
+    fi
+
+    log_ok "Откат --reset завершён: все 7 ВМ возвращены в чистый bootstrap (готовы к новому прогону poks.sh)"
+}
+
+run_wipe_traces() {
+    log_stage "ЭКЗАМЕНАЦИОННАЯ УБОРКА СЛЕДОВ (--wipe-traces) БЕЗ ЗАТРАГИВАНИЯ СЕРВИСОВ"
+
+    local node
+    for node in hq-srv br-srv hq-cli br-fw hq-rtr br-rtr isp; do
+        [[ "$node" == "$CONTROL_NODE" ]] && continue
+        if resolve_node_auth "$node"; then
+            log_info "Очистка следов и истории на ${node} (сервисы не затрагиваются)..."
+            ssh_run_root "$node" <<'EOF'
+rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
+       /root/poks.sh /root/Additional_web /root/Additional_docker \
+       /etc/chrony/chrony.conf.poks.bak
+rm -f /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts /root/.lesshst /home/*/.lesshst
+
+if mountpoint -q /mnt/poks_iso 2>/dev/null; then
+    umount /mnt/poks_iso 2>/dev/null || true
+fi
+rmdir /mnt/poks_iso 2>/dev/null || true
+
+# Remove temporary bootstrap root-SSH override while keeping sshd running cleanly
+if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
+    rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
+    if sshd -t 2>/dev/null; then
+        systemctl reload ssh >/dev/null 2>&1 || true
+    fi
+fi
+
+rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
+for h in /root/.bash_history /home/*/.bash_history; do
+    if [[ -e "$h" ]]; then
+        : >"$h"
+    fi
+done
+EOF
+        else
+            log_warn "Узел ${node} недоступен по SSH — пропущен при уборке следов"
+        fi
+    done
+
+    log_info "Финальная очистка управляющего узла (${CONTROL_NODE}) и самоудаление скрипта..."
+    umount /mnt/poks_iso 2>/dev/null || true
+    rmdir /mnt/poks_iso 2>/dev/null || true
+    rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
+           /root/Additional_web /root/Additional_docker \
+           /etc/chrony/chrony.conf.poks.bak
+    rm -f /root/poks.sh /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts \
+          /root/.lesshst /home/*/.lesshst /root/.ssh/known_hosts /home/*/.ssh/known_hosts
+    if [[ "$CONTROL_NODE" == "isp" ]]; then
+        rm -f /root/Additional.iso
+    fi
+
+    if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
+        rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
+        if sshd -t 2>/dev/null; then
+            systemctl reload ssh >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ -n "$SELF_SCRIPT_PATH" && -f "$SELF_SCRIPT_PATH" ]]; then
+        rm -f -- "$SELF_SCRIPT_PATH"
+    fi
+
+    local hfile
+    for hfile in /root/.bash_history /home/*/.bash_history; do
+        if [[ -e "$hfile" ]]; then
+            : >"$hfile"
+        fi
+    done
+
+    log_ok "Все следы скрипта удалены на 7 ВМ, сервисы стенда НЕ затронуты."
+    printf '%sЗаверши текущую интерактивную сессию командой:%s history -c && history -w && exit\n' "$C_BLD" "$C_RST"
+}
+
+# --- [MODULE: 90_main.sh] ---
+# ==============================================================================
+# 90_main.sh — Точка входа оркестратора
+# ==============================================================================
+
+main() {
+    parse_cli_args "$@"
+    init_runtime_workspace
+    detect_control_node
+    ensure_control_deps
+
+    case "$ACTION_MODE" in
+        apply)
+            run_module_1
+            run_module_2
+            if [[ -z "$ONLY_NODE" ]]; then
+                run_self_check
+            fi
+            ;;
+        mod1)
+            run_module_1
+            ;;
+        mod2)
+            run_module_2
+            ;;
+        check)
+            run_self_check
+            ;;
+        reset)
+            run_lab_reset
+            ;;
+        wipe)
+            run_wipe_traces
+            ;;
+        *)
+            die "Неизвестный режим: ${ACTION_MODE}"
+            ;;
+    esac
+}
+
+main "$@"

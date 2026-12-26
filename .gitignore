@@ -1,0 +1,3 @@
+serve/
+__pycache__/
+*.py[cod]
