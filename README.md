@@ -2,6 +2,8 @@
 
 Автономный однофайловый Bash-оркестратор [`dist/poks.sh`](dist/poks.sh) для автоматической настройки всех **7 виртуальных машин Debian 13 (Trixie)** в PNETLab строго под **Модуль 1 (27 баллов) + Модуль 2 (24 балла) = 51 балл** (без Модулей 3–4 и без генерации `.docx`).
 
+Полная пошаговая инструкция для **ручной настройки без скрипта** со всеми конфигами и командами проверки: [`MANUAL.md`](MANUAL.md).
+
 ---
 
 ## 1. Схема подключения в PNETLab (Debian 13)
@@ -22,9 +24,14 @@
 
 На свежих образах Debian 13 в PNETLab (логин `root`, пароль `Test123`) пакет `openssh-server` не установлен, в `/etc/apt/sources.list` раскомментирован `cdrom:`, а вход `root` по паролю в SSH по умолчанию закрыт (`prohibit-password`).
 
+> [!IMPORTANT]
+> **Критичная особенность колледжного образа Debian 13 (`linux-debian13-kkrit`):** фоновая служба `NetworkManager` через **~45 секунд таймаута DHCP сносит IP-адреса, назначенные вручную через `ip a add`**.
+> - На **`HQ-RTR`, `BR-RTR`, `BR-FW`, `HQ-SRV`, `BR-SRV`, `HQ-CLI`** (блоки `2.2–2.7`) **обязательно самой первой строкой** выполняй `systemctl stop NetworkManager`.
+> - На **`ISP`** (блок `2.1`) `NetworkManager` **НЕ останавливать** — там он поднимает и держит DHCP на `ens3` через `nmcli dev connect ens3`.
+
 Выполни короткие команды строго сверху вниз (так каждая следующая ВМ сразу получает Интернет через `ISP` для `apt install -y openssh-server`):
 
-### 2.1. `ISP` (управляющая ВМ — с неё потом запускается `poks.sh`)
+### 2.1. `ISP` (управляющая ВМ — `NetworkManager` НЕ останавливать, с неё запускается `poks.sh`)
 ```bash
 nmcli dev connect ens3
 ip l set ens4 up; ip l set ens5 up
@@ -39,6 +46,7 @@ apt update && apt install -y openssh-server wget
 
 ### 2.2. `HQ-RTR`
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up; ip l set ens4 up; ip l set ens5 up
 ip a add 172.16.1.2/28 dev ens3
 ip a add 192.168.100.1/27 dev ens4
@@ -55,13 +63,16 @@ echo "PermitRootLogin yes" > /etc/ssh/sshd_config.d/00-bootstrap.conf
 systemctl enable --now ssh && systemctl restart ssh
 ```
 
-### 2.3. `BR-RTR`
+### 2.3. `BR-RTR` *(внимание: обязательно пропиши ОБА маршрута `ip r replace`!)*
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up; ip l set ens4 up
 ip a add 172.16.2.2/28 dev ens3
 ip a add 172.16.10.1/30 dev ens4
-ip r replace default via 172.16.2.1
-ip r replace 172.16.20.0/28 via 172.16.10.2
+
+ip r replace default via 172.16.2.1        # в интернет (на ISP)
+ip r replace 172.16.20.0/28 via 172.16.10.2 # обратный маршрут к BR-SRV (через BR-FW)
+
 sysctl -w net.ipv4.ip_forward=1
 nft add table ip nat
 nft 'add chain ip nat postrouting { type nat hook postrouting priority 100 ; }'
@@ -75,6 +86,7 @@ systemctl enable --now ssh && systemctl restart ssh
 
 ### 2.4. `BR-FW`
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up; ip l set ens4 up
 ip a add 172.16.10.2/30 dev ens3
 ip a add 172.16.20.1/28 dev ens4
@@ -89,6 +101,7 @@ systemctl enable --now ssh && systemctl restart ssh
 
 ### 2.5. `HQ-SRV`
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up
 ip a add 192.168.100.2/27 dev ens3
 ip r replace default via 192.168.100.1
@@ -101,6 +114,7 @@ systemctl enable --now ssh && systemctl restart ssh
 
 ### 2.6. `BR-SRV`
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up
 ip a add 172.16.20.2/28 dev ens3
 ip r replace default via 172.16.20.1
@@ -113,6 +127,7 @@ systemctl enable --now ssh && systemctl restart ssh
 
 ### 2.7. `HQ-CLI` *(временный статический IP `192.168.200.2/28`, шлюз `192.168.200.1`)*
 ```bash
+systemctl stop NetworkManager
 ip l set ens3 up
 ip a add 192.168.200.2/28 dev ens3
 ip r replace default via 192.168.200.1
@@ -128,11 +143,10 @@ systemctl enable --now ssh && systemctl restart ssh
 
 ## 3. Запуск оркестратора с ОДНОЙ машины (`ISP`)
 
-Зайди на **`ISP`** под `root`, скачай собранный `dist/poks.sh` и запусти:
+Зайди на **`ISP`** под `root`, скачай собранный `dist/poks.sh` по короткой ссылке (или с локального HTTP-сервера) и запусти:
 
 ```bash
-wget --no-hsts -O poks.sh http://<HOST_OR_URL>/poks.sh
-bash poks.sh
+wget --no-hsts -O poks.sh https://clck.ru/3Xs2w9 && bash poks.sh
 ```
 
 Если образ `Additional.iso` раздаётся с другого URL (по умолчанию используется `http://192.168.227.92:8081/Additional.iso`, либо авто-поиск примонтированного `/dev/sr0` и `/root/Additional.iso`):
