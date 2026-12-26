@@ -15,6 +15,7 @@ main() {
             run_module_2
             if [[ -z "$ONLY_NODE" ]]; then
                 run_self_check
+                show_defense_outputs
             fi
             ;;
         mod1)
@@ -25,6 +26,9 @@ main() {
             ;;
         check)
             run_self_check
+            ;;
+        show)
+            show_defense_outputs
             ;;
         reset)
             run_lab_reset

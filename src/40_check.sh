@@ -232,3 +232,194 @@ EOF
         return 1
     fi
 }
+
+# Broadcasts formatted read-only defense outputs directly into open /dev/pts/[0-9]*
+# terminals on each of the 7 VMs (and directly to current terminal on ISP).
+show_defense_outputs() {
+    log_stage "ВЫВОД ПРОВЕРОЧНЫХ РЕЗУЛЬТАТОВ В ТЕРМИНАЛЫ ВМ (--show)"
+
+    local ctrl_tty=""
+    ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+
+    # Order non-control nodes first so CONTROL_NODE (ISP) prints last on the active screen
+    local -a ordered_nodes=()
+    local cand
+    for cand in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
+        [[ "$cand" == "$CONTROL_NODE" ]] && continue
+        ordered_nodes+=("$cand")
+    done
+    ordered_nodes+=("$CONTROL_NODE")
+
+    local node is_local out sent_cnt
+    for node in "${ordered_nodes[@]}"; do
+        should_run_node "$node" || continue
+
+        if [[ "$node" != "$CONTROL_NODE" ]] && ! resolve_node_auth "$node"; then
+            log_warn "Узел ${node} недоступен по SSH — вывод в терминал пропущен"
+            continue
+        fi
+
+        is_local="0"
+        if [[ "$node" == "$CONTROL_NODE" ]]; then
+            is_local="1"
+        fi
+
+        out="$(ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" <<'EOF' || true
+b_grn=$'\033[1;32m'
+b_cyn=$'\033[1;36m'
+b_blu=$'\033[1;34m'
+b_rst=$'\033[0m'
+
+sec() {
+    printf '\n%s=== %s ===%s\n' "$b_cyn" "$1" "$b_rst"
+}
+
+report="$({
+    printf '%s======================================================================%s\n' "$b_blu" "$b_rst"
+    printf '%s>>> [%s] %s — КОНТРОЛЬНЫЕ РЕЗУЛЬТАТЫ УЗЛА%s\n' "$b_grn" "${NODE_ROLE^^}" "$(hostname 2>/dev/null || true)" "$b_rst"
+    printf '%s======================================================================%s\n' "$b_blu" "$b_rst"
+
+    case "$NODE_ROLE" in
+        isp)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "NFTABLES (nft list ruleset)"
+            nft list ruleset 2>&1 || true
+            sec "CHRONY NTP (chronyc sources)"
+            chronyc sources 2>&1 || true
+            ;;
+        hq-rtr)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "USER (id net_admin)"
+            id net_admin 2>&1 || true
+            sec "OVS (ovs-vsctl show)"
+            ovs-vsctl show 2>&1 || true
+            sec "OSPF NEIGHBORS (vtysh -c 'show ip ospf neighbor')"
+            vtysh -c "show ip ospf neighbor" 2>&1 || true
+            sec "OSPF ROUTES (vtysh -c 'show ip route ospf')"
+            vtysh -c "show ip route ospf" 2>&1 || true
+            sec "DHCP (systemctl is-active isc-dhcp-server)"
+            systemctl is-active isc-dhcp-server 2>&1 || true
+            ;;
+        br-rtr)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "USER (id net_admin)"
+            id net_admin 2>&1 || true
+            sec "OSPF NEIGHBORS (vtysh -c 'show ip ospf neighbor')"
+            vtysh -c "show ip ospf neighbor" 2>&1 || true
+            sec "OSPF ROUTES (vtysh -c 'show ip route ospf')"
+            vtysh -c "show ip route ospf" 2>&1 || true
+            sec "CHRONY NTP (chronyc sources)"
+            chronyc sources 2>&1 || true
+            ;;
+        br-fw)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "ROUTES (ip r)"
+            ip r 2>&1 || true
+            sec "OSPF NEIGHBORS (vtysh -c 'show ip ospf neighbor')"
+            vtysh -c "show ip ospf neighbor" 2>&1 || true
+            sec "NFTABLES (nft list ruleset)"
+            nft list ruleset 2>&1 || true
+            sec "DNS RESOLVER (cat /etc/resolv.conf)"
+            cat /etc/resolv.conf 2>&1 || true
+            ;;
+        hq-srv)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "USER (id sshuser)"
+            id sshuser 2>&1 || true
+            sec "PORTS (ss -tulpn | grep -E '2027|53|80|3306')"
+            { ss -tulpn | grep -E '2027|53|80|3306'; } 2>&1 || true
+            sec "DNS A & PTR (dig @192.168.100.2)"
+            dig @192.168.100.2 hq-srv.au-team.irpo +short 2>&1 || true
+            dig @192.168.100.2 -x 192.168.100.2 +short 2>&1 || true
+            sec "CHRONY NTP (chronyc sources)"
+            chronyc sources 2>&1 || true
+            sec "SERVICES (systemctl is-active dnsmasq apache2 mariadb)"
+            systemctl is-active dnsmasq apache2 mariadb 2>&1 || true
+            ;;
+        br-srv)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "USER (id sshuser)"
+            id sshuser 2>&1 || true
+            sec "PORTS (ss -tulpn | grep 2027)"
+            { ss -tulpn | grep 2027; } 2>&1 || true
+            sec "SAMBA AD USERS (samba-tool user list)"
+            samba-tool user list 2>&1 || true
+            sec "SAMBA PASSWORD POLICY (samba-tool domain passwordsettings show)"
+            samba-tool domain passwordsettings show 2>&1 || true
+            sec "DOCKER (docker ps)"
+            docker ps 2>&1 || true
+            sec "ANSIBLE (ansible all -m ping)"
+            ansible all -m ping 2>&1 || true
+            sec "CHRONY NTP (chronyc sources)"
+            chronyc sources 2>&1 || true
+            ;;
+        hq-cli)
+            sec "HOSTNAME (hostnamectl)"
+            hostnamectl 2>&1 || true
+            sec "IP (ip -br a)"
+            ip -br a 2>&1 || true
+            sec "CHRONY NTP (chronyc sources)"
+            chronyc sources 2>&1 || true
+            sec "DOMAIN REALM (realm list)"
+            realm list 2>&1 || true
+            sec "DOMAIN USER (id hquser1@au-team.irpo)"
+            id hquser1@au-team.irpo 2>&1 || true
+            sec "SUDOERS (sudo -l -U hquser1@au-team.irpo)"
+            sudo -l -U hquser1@au-team.irpo 2>&1 || true
+            sec "PING BR-SRV (ping -c2 172.16.20.2)"
+            ping -c2 172.16.20.2 2>&1 || true
+            ;;
+    esac
+    printf '%s======================================================================%s\n' "$b_blu" "$b_rst"
+})"
+
+remote_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+sent=0
+for pts in /dev/pts/[0-9]*; do
+    [[ -c "$pts" ]] || continue
+    [[ -n "${SKIP_TTY:-}" && "$pts" == "$SKIP_TTY" ]] && continue
+    [[ -n "$remote_tty" && "$pts" == "$remote_tty" ]] && continue
+    if printf '\n%s\n' "$report" | timeout 2 tee "$pts" >/dev/null 2>&1; then
+        sent=$((sent + 1))
+    fi
+done
+
+if [[ "${IS_LOCAL:-0}" == "1" ]]; then
+    printf '%s\n' "$report"
+else
+    printf 'SENT:%d\n' "$sent"
+fi
+EOF
+)" || true
+
+        if [[ "$is_local" == "1" ]]; then
+            printf '\n%s\n' "$out"
+            log_ok "${node}: проверочный отчёт выведен в текущий терминал"
+        else
+            sent_cnt="${out#SENT:}"
+            if [[ "$sent_cnt" =~ ^[1-9][0-9]*$ ]]; then
+                log_ok "${node}: проверочный отчёт отправлен в открытые терминалы (/dev/pts/*: ${sent_cnt})"
+            else
+                log_info "${node}: открытых терминалов /dev/pts/* не обнаружено (пропущено)"
+            fi
+        fi
+    done
+}

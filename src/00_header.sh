@@ -44,7 +44,7 @@ readonly SSH_HARDENED_PORT="2027"
 readonly SSH_BANNER_TEXT="Authorized access only"
 
 # --- Runtime Options (overridable via CLI flags) ------------------------------
-ACTION_MODE="apply"          # apply | mod1 | mod2 | check | reset | wipe
+ACTION_MODE="apply"          # apply | mod1 | mod2 | check | show | reset | wipe
 ONLY_NODE=""                 # optional single target node filter
 ISO_URL="${POKS_ISO_URL:-http://192.168.227.92:8081/Additional.iso}"
 POKS_TZ="${POKS_TZ:-Asia/Krasnoyarsk}"
@@ -105,6 +105,8 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
   --only <node>            Применить выбранный режим только к одной ВМ
                            (isp|hq-rtr|br-rtr|br-fw|hq-srv|br-srv|hq-cli)
   --check                  Read-only self-check всех 7 ВМ (таблица PASS/FAIL)
+  --show                   Вывести проверочные отчёты прямо в открытые терминалы
+                           всех 7 ВМ (/dev/pts/* + текущий терминал ISP)
   --reset                  Безопасный откат лабы в исходное bootstrap-состояние
                            (для повторных прогонов дома в PNETLab)
   --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh,
@@ -159,6 +161,10 @@ parse_cli_args() {
                 ;;
             --check)
                 ACTION_MODE="check"
+                shift
+                ;;
+            --show)
+                ACTION_MODE="show"
                 shift
                 ;;
             --reset)
