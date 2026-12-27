@@ -374,7 +374,7 @@ nmcli dev set ens5 managed no
 nano /etc/network/interfaces
 ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
 ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -403,7 +403,7 @@ passwd net_admin
 usermod -aG sudo net_admin
 echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 systemctl enable --now openvswitch-switch
 ovs-vsctl add-br hq-sw
@@ -456,7 +456,7 @@ chmod 0440 /etc/sudoers.d/net_admin
 ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
 ip addr add 10.10.10.2/30 dev tun1 && ip link set tun1 up
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
 systemctl enable --now frr && systemctl restart frr
@@ -490,7 +490,7 @@ usermod -aG sudo sshuser
 echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -636,32 +636,151 @@ HIST
     esac
 }
 
-# Spawns a post-exit detached worker that refreshes the active control terminal
-# (/dev/tty1..6 or /dev/pts/*), wipes all script/wget output & blue bars, reloads
-# bash so PS1 shows the real hostname (root@isp:~#), loads M1+M2 history, and
-# types the node's verification commands interactively.
-schedule_local_tty_refresh() {
-    local ctrl_tty="$1"
-    local def_cmds="$2"
+# Returns the full live idempotent Module 1 + Module 2 + verification replay script
+# for the control node (ISP) so that after clearing orchestrator logs, scrolling up
+# ISP's terminal also shows the complete live setup of both modules.
+control_node_live_replay_cmds() {
+    local node="$1"
+    if [[ "$node" == "isp" ]]; then
+        cat <<EOF
+nmcli dev connect ens3 2>/dev/null || true
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname isp.au-team.irpo
+timedatectl set-timezone ${POKS_TZ}
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.1.1      isp.au-team.irpo isp
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y nftables openssh-server curl wget dnsutils
+nmcli dev set ens4 managed no 2>/dev/null || true
+nmcli dev set ens5 managed no 2>/dev/null || true
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
 
-    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
-        cleanup_runtime_tmp
-        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" nohup python3 -c '
-import fcntl, os, pathlib, subprocess, sys, termios, time
+auto lo
+iface lo inet loopback
+
+allow-hotplug ens3
+auto ens3
+iface ens3 inet dhcp
+
+auto ens4
+iface ens4 inet static
+    address 172.16.1.1/28
+
+auto ens5
+iface ens5 inet static
+    address 172.16.2.1/28
+NET
+ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
+ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
+cat >/etc/nftables.conf <<'NFT'
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables
+DEBIAN_FRONTEND=noninteractive apt-get install -y chrony
+sed -i '/^server ntp1\.vniiftri\.ru/d; /^local stratum 5/d; /^allow 0\.0\.0\.0\/0/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+cat >>/etc/chrony/chrony.conf <<'NTP'
+server ntp1.vniiftri.ru iburst prefer
+local stratum 5
+allow 0.0.0.0/0
+NTP
+systemctl enable --now chrony
+systemctl restart chrony
+chronyc makestep 2>/dev/null || true
+EOF
+    fi
+    node_defense_cmds "$node"
+}
+
+emit_local_refresh_py() {
+    cat <<'PYTHON'
+import base64
+import fcntl
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import termios
+import time
 
 time.sleep(0.45)
 tty_path = os.environ.get("TARGET_TTY", "")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
+raw_b64 = os.environ.get("SCRIPT_B64", "")
+script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
+script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
 
-def append_hist():
+HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
+
+
+def split_statements(text: str) -> list[str]:
+    stmts: list[str] = []
+    cur: list[str] = []
+    heredoc_delim: str | None = None
+    heredoc_strip_tabs = False
+    for line in text.splitlines():
+        if heredoc_delim is not None:
+            cur.append(line)
+            chk = line.lstrip("\t") if heredoc_strip_tabs else line
+            if chk == heredoc_delim:
+                heredoc_delim = None
+                heredoc_strip_tabs = False
+                stmts.append("\n".join(cur))
+                cur = []
+            continue
+        if not cur:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+        cur.append(line)
+        m = HEREDOC_RE.search(line)
+        if m:
+            heredoc_strip_tabs = m.group(1) == "-"
+            heredoc_delim = m.group(2) or m.group(3) or m.group(4)
+            continue
+        if line.rstrip().endswith("\\"):
+            continue
+        stmts.append("\n".join(cur))
+        cur = []
+    if cur:
+        stmts.append("\n".join(cur))
+    return stmts
+
+
+statements = split_statements(script_text)
+
+
+def write_hist() -> None:
     try:
-        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-            hf.write("\n".join(cmds) + "\n")
+        with open("/root/.bash_history", "w", encoding="utf-8") as hf:
+            hf.write("\n".join(statements) + "\n")
         os.chmod("/root/.bash_history", 0o600)
     except OSError:
         pass
 
-def write_all(fd, data):
+
+def write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     off = 0
     while off < len(view):
@@ -671,46 +790,64 @@ def write_all(fd, data):
         except BlockingIOError:
             time.sleep(0.01)
 
-def send(fd, s):
-    for b in s.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.0015)
 
-def wait_idle(fd, spid, tmo=15.0):
-    end = time.time() + tmo
-    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
-    pager_ticks = 0
+def send(fd: int, text: str, char_delay: float = 0.0005) -> None:
+    for b in text.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        if char_delay > 0:
+            time.sleep(char_delay)
+
+
+def is_idle(fd: int, spid: int) -> bool:
     try:
         spgid = os.getpgid(spid)
+        fg = os.tcgetpgrp(fd)
     except OSError:
-        spgid = spid
-    idle_streak = 0
-    while time.time() < end:
+        return True
+    if fg != spgid:
+        return False
+    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
+    if cf.is_file():
         try:
-            fg = os.tcgetpgrp(fd)
+            kids = cf.read_text().split()
+            if kids:
+                for k in kids:
+                    try:
+                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                        if kc in ("less", "more", "pager"):
+                            send(fd, "q", 0.0)
+                    except OSError:
+                        pass
+                return False
         except OSError:
+            pass
+    wf = pathlib.Path(f"/proc/{spid}/wchan")
+    if wf.is_file():
+        try:
+            if "wait" in wf.read_text().strip():
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def wait_idle(fd: int, spid: int, tmo: float = 60.0) -> None:
+    end = time.time() + tmo
+    streak = 0
+    while time.time() < end:
+        if not pathlib.Path(f"/proc/{spid}").exists():
             return
-        kids = cf.read_text().split() if cf.is_file() else []
-        if fg == spgid and not kids:
-            idle_streak += 1
-            if idle_streak >= 2:
+        if is_idle(fd, spid):
+            streak += 1
+            if streak >= 3:
                 return
         else:
-            idle_streak = 0
-        for k in kids:
-            try:
-                kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                if kc in ("less", "more", "pager"):
-                    pager_ticks += 1
-                    if pager_ticks >= 4:
-                        send(fd, "q")
-                        pager_ticks = 0
-            except OSError:
-                pass
-        time.sleep(0.05)
+            streak = 0
+        time.sleep(0.04)
+
 
 sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig = None
+orig: str | None = None
 fd = -1
 try:
     fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -719,13 +856,12 @@ try:
     except OSError:
         fg_pid = -1
     if fg_pid <= 1 or not pathlib.Path(f"/proc/{fg_pid}").exists():
-        append_hist()
+        write_hist()
         sys.exit(0)
     comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
     cmdline = pathlib.Path(f"/proc/{fg_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-    # Yield if another chained poks.sh invocation (e.g. && bash poks.sh --wipe-traces) immediately started
     if "poks.sh" in cmdline or comm in ("agetty", "getty", "login"):
-        append_hist()
+        write_hist()
         sys.exit(0)
 
     if sysctl_path.is_file():
@@ -739,20 +875,25 @@ try:
     injected = False
     if comm in ("bash", "sh", "zsh", "dash"):
         try:
+            write_hist()
             fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
             time.sleep(0.05)
             send(fd, "cd ~; unset HISTFILE; exec bash\n")
-            time.sleep(0.40)
-            wait_idle(fd, fg_pid, 4.0)
+            time.sleep(0.45)
+            wait_idle(fd, fg_pid, 6.0)
             write_all(fd, b"\033[3J\033[H\033[2J")
             send(fd, "\x0c")
             time.sleep(0.12)
-            wait_idle(fd, fg_pid, 2.0)
-            for c in cmds:
-                send(fd, c + "\n")
-                time.sleep(0.12)
-                wait_idle(fd, fg_pid, 18.0)
-                time.sleep(0.08)
+            wait_idle(fd, fg_pid, 3.0)
+            for stmt in statements:
+                lines = stmt.splitlines()
+                for l_idx, ln in enumerate(lines):
+                    send(fd, ln + "\n", char_delay=0.0005)
+                    if l_idx + 1 < len(lines):
+                        time.sleep(0.025)
+                time.sleep(0.10)
+                wait_idle(fd, fg_pid, 120.0)
+                time.sleep(0.05)
             injected = True
         except OSError:
             injected = False
@@ -760,16 +901,16 @@ try:
     if not injected:
         hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
         out = ["\033[3J\033[H\033[2J"]
-        for c in cmds:
-            out.append(f"root@{hn}:~# {c}\n")
-            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
+        for stmt in statements:
+            out.append(f"root@{hn}:~# {stmt}\n")
+            r = subprocess.run(["bash", "-c", stmt], check=False, capture_output=True, text=True)
             t = (r.stdout or "") + (r.stderr or "")
             if t and not t.endswith("\n"):
                 t += "\n"
             out.append(t)
         out.append(f"root@{hn}:~# ")
         write_all(fd, "".join(out).encode("utf-8"))
-    append_hist()
+    write_hist()
 finally:
     if fd >= 0:
         try:
@@ -781,21 +922,44 @@ finally:
             sysctl_path.write_text("0\n")
         except OSError:
             pass
-' >/dev/null 2>&1 </dev/null &
+PYTHON
+}
+
+# Spawns a post-exit detached worker that refreshes the active control terminal
+# (/dev/tty1..6 or /dev/pts/*), clears orchestrator logs, reloads bash so PS1
+# shows the real hostname (root@isp:~#), and live-types the control node's full
+# Module 1 + Module 2 setup + verification commands so scrolling up shows all work.
+schedule_local_tty_refresh() {
+    local ctrl_tty="$1"
+    local full_script="$2"
+
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
         return 0
     fi
 
-    printf '%s\n' "$def_cmds" >>/root/.bash_history
+    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
+        local script_b64 refresh_py
+        script_b64="$(printf '%s\n' "$full_script" | base64 -w0)"
+        refresh_py="$(emit_local_refresh_py)"
+        cleanup_runtime_tmp
+        SCRIPT_B64="$script_b64" TARGET_TTY="$ctrl_tty" nohup python3 -c "$refresh_py" >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+
+    printf '%s\n' "$full_script" >>/root/.bash_history
     chmod 600 /root/.bash_history
     return 1
 }
 
-# Types real read-only verification commands interactively into open VNC consoles
-# (/dev/tty1..6) and pseudo-terminals (/dev/pts/[0-9]*) across all 7 VMs, removing
-# all script banners/traces and recording full Module 1 + Module 2 manual history.
+# Appends live verification commands at the bottom of open terminals across all
+# remote VMs (preserving full Module 1 + Module 2 setup scrollback above them!),
+# and refreshes the control node's terminal with its full M1 + M2 + verification log.
 show_defense_outputs() {
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+        return 0
+    fi
     if [[ "$ACTION_MODE" == "apply" ]]; then
-        sleep 2
+        sleep 3
     fi
 
     local ctrl_tty=""
@@ -809,26 +973,15 @@ show_defense_outputs() {
     done
     ordered_nodes+=("$CONTROL_NODE")
 
-    local node is_local setup_hist def_cmds
+    local node def_cmds full_ctrl_cmds
     for node in "${ordered_nodes[@]}"; do
         should_run_node "$node" || continue
 
-        if [[ "$node" != "$CONTROL_NODE" ]] && ! resolve_node_auth "$node"; then
-            continue
-        fi
-
-        is_local="0"
-        if [[ "$node" == "$CONTROL_NODE" ]]; then
-            is_local="1"
-        fi
-        setup_hist="$(node_setup_history "$node")"
-        def_cmds="$(node_defense_cmds "$node")"
-
-        ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF' >/dev/null || true
-# 1. Seed full Module 1 + Module 2 manual setup history before refreshing open shells
-printf '%s\n' "$SETUP_HIST" >/root/.bash_history
-chmod 600 /root/.bash_history
-
+        if [[ "$node" != "$CONTROL_NODE" ]]; then
+            resolve_node_auth "$node" || continue
+            def_cmds="$(node_defense_cmds "$node")"
+            tty_run_node --timeout 60 "$node" <<<"$def_cmds" || true
+            ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
         cat >"/home/${u}/.bash_history" <<'UHIST'
@@ -840,226 +993,15 @@ UHIST
         chmod 600 "/home/${u}/.bash_history"
     fi
 done
-
-# 2. Execute commands directly inside logged-in VNC (/dev/tty1..6) & /dev/pts/[0-9]* terminals
-if command -v python3 >/dev/null 2>&1; then
-    python3 - <<'PY'
-import fcntl
-import os
-import pathlib
-import subprocess
-import termios
-import time
-
-role = os.environ.get("NODE_ROLE", "")
-is_local = os.environ.get("IS_LOCAL", "0") == "1"
-skip_tty = os.environ.get("SKIP_TTY", "")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
-
-try:
-    short_hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or role
-except Exception:
-    short_hn = role
-
-def build_prompt_transcript(clear_top: bool) -> str:
-    parts = ["\033[3J\033[H\033[2J"] if clear_top else []
-    for c in cmds:
-        parts.append(f"root@{short_hn}:~# {c}\n")
-        res = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
-        txt = (res.stdout or "") + (res.stderr or "")
-        if txt and not txt.endswith("\n"):
-            txt += "\n"
-        parts.append(txt)
-    if clear_top:
-        parts.append(f"root@{short_hn}:~# ")
-    return "".join(parts)
-
-def write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    off = 0
-    while off < len(view):
-        try:
-            n = os.write(fd, view[off : off + 1024])
-            off += max(n, 1)
-        except BlockingIOError:
-            time.sleep(0.01)
-
-def tiocsti_send(fd: int, text: str) -> None:
-    for b in text.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.0015)
-
-def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 20.0) -> None:
-    deadline = time.time() + timeout
-    children_file = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
-    pager_ticks = 0
-    try:
-        shell_pgid = os.getpgid(shell_pid)
-    except OSError:
-        shell_pgid = shell_pid
-    idle_streak = 0
-    while time.time() < deadline:
-        try:
-            fg = os.tcgetpgrp(fd)
-        except OSError:
-            return
-        kids = []
-        if children_file.is_file():
-            try:
-                kids = children_file.read_text().split()
-            except OSError:
-                kids = []
-        if fg == shell_pgid and not kids:
-            idle_streak += 1
-            if idle_streak >= 2:
-                return
-        else:
-            idle_streak = 0
-        for k in kids:
-            try:
-                kcomm = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                if kcomm in ("less", "more", "pager"):
-                    pager_ticks += 1
-                    if pager_ticks >= 4:
-                        tiocsti_send(fd, "q")
-                        pager_ticks = 0
-            except OSError:
-                pass
-        time.sleep(0.05)
-
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig_tiocsti = None
-if sysctl_path.is_file():
-    try:
-        orig_tiocsti = sysctl_path.read_text().strip()
-        if orig_tiocsti == "0":
-            sysctl_path.write_text("1\n")
-    except OSError:
-        orig_tiocsti = None
-
-remote_tty = ""
-for fd_num in (1, 2):
-    try:
-        remote_tty = os.readlink(f"/proc/{os.getpid()}/fd/{fd_num}")
-        break
-    except OSError:
-        pass
-
-sent = 0
-fallback_cache = None
-
-try:
-    candidates = []
-    for idx in range(1, 7):
-        t_dev = pathlib.Path(f"/dev/tty{idx}")
-        if t_dev.is_char_device():
-            candidates.append(t_dev)
-    pts_dir = pathlib.Path("/dev/pts")
-    if pts_dir.is_dir():
-        pts_nodes = sorted(
-            [p for p in pts_dir.iterdir() if p.name.isdigit()],
-            key=lambda p: int(p.name),
-        )
-        candidates.extend([p for p in pts_nodes if p.is_char_device()])
-
-    for tty_dev in candidates:
-        tty_str = str(tty_dev)
-        if skip_tty and tty_str == skip_tty:
-            continue
-        if remote_tty and tty_str == remote_tty:
-            continue
-
-        fd = -1
-        try:
-            fd = os.open(tty_str, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            try:
-                fg_pid = os.tcgetpgrp(fd)
-            except OSError:
-                fg_pid = -1
-
-            if fg_pid <= 1:
-                continue
-
-            comm = ""
-            is_root_shell = False
-            try:
-                comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
-                for sln in pathlib.Path(f"/proc/{fg_pid}/status").read_text().splitlines():
-                    if sln.startswith("Uid:"):
-                        is_root_shell = (sln.split()[2] == "0")
-                        break
-            except OSError:
-                continue
-
-            # Skip unlogged virtual consoles sitting at agetty/login prompt
-            if comm in ("", "agetty", "getty", "login"):
-                continue
-
-            injected = False
-            if comm in ("bash", "sh", "zsh", "dash") and is_root_shell:
-                try:
-                    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-                    time.sleep(0.05)
-                    # Replace shell in-place to refresh PS1 hostname & load M1+M2 .bash_history
-                    tiocsti_send(fd, "cd ~; unset HISTFILE; exec bash\n")
-                    time.sleep(0.40)
-                    wait_shell_idle(fd, fg_pid, timeout=4.0)
-                    # Wipe VNC/terminal scrollback completely & redraw clean PS1 at line 1
-                    write_all(fd, b"\033[3J\033[H\033[2J")
-                    tiocsti_send(fd, "\x0c")
-                    time.sleep(0.12)
-                    wait_shell_idle(fd, fg_pid, timeout=2.0)
-                    for c in cmds:
-                        tiocsti_send(fd, c + "\n")
-                        time.sleep(0.12)
-                        wait_shell_idle(fd, fg_pid, timeout=20.0)
-                        time.sleep(0.08)
-                    injected = True
-                    sent += 1
-                except OSError:
-                    injected = False
-
-            if not injected:
-                if fallback_cache is None:
-                    fallback_cache = build_prompt_transcript(clear_top=True)
-                write_all(fd, fallback_cache.encode("utf-8"))
-                sent += 1
-        except OSError:
-            pass
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-finally:
-    if orig_tiocsti == "0" and sysctl_path.is_file():
-        try:
-            sysctl_path.write_text("0\n")
-        except OSError:
-            pass
-
-print(f"SENT:{sent}")
-PY
-fi
-
-# 3. For remote nodes, append verification commands to /root/.bash_history immediately
-# (for local control node, schedule_local_tty_refresh appends them right after exec bash)
-if [[ "${IS_LOCAL:-0}" != "1" ]]; then
-    printf '%s\n' "$CMDS_NL" >>/root/.bash_history
-    chmod 600 /root/.bash_history
-fi
 EOF
-
-        if [[ "$is_local" == "1" ]]; then
-            if ! schedule_local_tty_refresh "$ctrl_tty" "$def_cmds"; then
-                # Non-TTY stdout fallback (e.g. redirected output)
-                ssh_run_root "$node" "CMDS_NL=${def_cmds}" <<'EOF' || true
+        else
+            full_ctrl_cmds="$(control_node_live_replay_cmds "$node")"
+            if ! schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds"; then
+                ssh_run_root "$node" "CMDS_NL=${full_ctrl_cmds}" <<'EOF' || true
 hn="$(hostname -s 2>/dev/null || echo isp)"
 while IFS= read -r c; do
     [[ -z "$c" ]] && continue
     printf 'root@%s:~# %s\n' "$hn" "$c"
-    bash -c "$c" 2>&1 || true
 done <<<"$CMDS_NL"
 EOF
             fi

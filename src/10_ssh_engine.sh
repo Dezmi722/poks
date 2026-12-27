@@ -481,9 +481,543 @@ EOF
     die "Таймаут завершения фоновой транзакции '${tag}' на '${node}'"
 }
 
+# Outputs the standalone Python TTY live-typing worker (single source of truth
+# for both synchronous and detached network/SSH-disrupting transactions).
+emit_tty_worker_py() {
+    cat <<'PYTHON'
+import base64
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import termios
+import time
+
+raw_b64 = os.environ.get("SCRIPT_B64", "")
+stmt_timeout = float(os.environ.get("STMT_TIMEOUT", "600"))
+is_control = os.environ.get("IS_CONTROL", "0") == "1"
+skip_tty = os.environ.get("SKIP_TTY", "")
+
+script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
+script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+
+HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
+
+
+def split_statements(text: str) -> list[str]:
+    stmts: list[str] = []
+    cur: list[str] = []
+    heredoc_delim: str | None = None
+    heredoc_strip_tabs = False
+
+    for line in text.splitlines():
+        if heredoc_delim is not None:
+            cur.append(line)
+            chk = line.lstrip("\t") if heredoc_strip_tabs else line
+            if chk == heredoc_delim:
+                heredoc_delim = None
+                heredoc_strip_tabs = False
+                stmts.append("\n".join(cur))
+                cur = []
+            continue
+
+        if not cur:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+
+        cur.append(line)
+        m = HEREDOC_RE.search(line)
+        if m:
+            heredoc_strip_tabs = m.group(1) == "-"
+            heredoc_delim = m.group(2) or m.group(3) or m.group(4)
+            continue
+
+        if line.rstrip().endswith("\\"):
+            continue
+
+        stmts.append("\n".join(cur))
+        cur = []
+
+    if cur:
+        stmts.append("\n".join(cur))
+    return stmts
+
+
+def proc_uid(pid: int) -> int:
+    try:
+        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("Uid:"):
+                return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return -1
+
+
+def has_sshd_ancestor(pid: int) -> bool:
+    cur = pid
+    for _ in range(24):
+        if cur <= 1:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+            if comm == "sshd":
+                return True
+            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
+            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return False
+
+
+def get_own_tty() -> str:
+    for fd_num in (0, 1, 2):
+        try:
+            return os.readlink(f"/proc/{os.getpid()}/fd/{fd_num}")
+        except OSError:
+            pass
+    return ""
+
+
+def try_open_shell_tty(tty_path: str, own_tty: str, require_no_sshd: bool) -> tuple[int, str, int] | None:
+    if (skip_tty and tty_path == skip_tty) or (own_tty and tty_path == own_tty):
+        return None
+    fd = -1
+    try:
+        fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fg_pid = os.tcgetpgrp(fd)
+        if fg_pid <= 1:
+            os.close(fd)
+            return None
+        comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+        if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(fg_pid) != 0:
+            os.close(fd)
+            return None
+        if require_no_sshd and has_sshd_ancestor(fg_pid):
+            os.close(fd)
+            return None
+        return (fd, tty_path, fg_pid)
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
+def scan_pts_shells(own_tty: str) -> tuple[int, str, int] | None:
+    pts_dir = pathlib.Path("/dev/pts")
+    if not pts_dir.is_dir():
+        return None
+    nodes = sorted(
+        [p for p in pts_dir.iterdir() if p.name.isdigit() and p.is_char_device()],
+        key=lambda p: int(p.name),
+    )
+    for p in nodes:
+        hit = try_open_shell_tty(str(p), own_tty, require_no_sshd=True)
+        if hit is not None:
+            return hit
+    return None
+
+
+def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
+    term_bin = None
+    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            term_bin = found
+            break
+    if not term_bin:
+        return None
+
+    desk_env: dict[str, str] | None = None
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+            try:
+                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                parsed: dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if parsed.get("DISPLAY"):
+                    desk_env = parsed
+                    break
+            except OSError:
+                continue
+
+    if not desk_env:
+        return None
+
+    launch_env = os.environ.copy()
+    launch_env["DISPLAY"] = desk_env["DISPLAY"]
+    if "XAUTHORITY" in desk_env:
+        launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
+    if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
+        launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
+    launch_env["HOME"] = "/root"
+
+    try:
+        subprocess.Popen(
+            [term_bin],
+            env=launch_env,
+            cwd="/root",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        time.sleep(0.15)
+        hit = scan_pts_shells(own_tty)
+        if hit is not None:
+            time.sleep(0.25)
+            return hit
+    return None
+
+
+def find_target_tty() -> tuple[int, str, int] | None:
+    own_tty = get_own_tty()
+    hit = scan_pts_shells(own_tty)
+    if hit is not None:
+        return hit
+
+    if not is_control:
+        hit = try_launch_x11_terminal(own_tty)
+        if hit is not None:
+            return hit
+
+    for idx in range(1, 7):
+        t_path = f"/dev/tty{idx}"
+        if pathlib.Path(t_path).is_char_device():
+            hit = try_open_shell_tty(t_path, own_tty, require_no_sshd=False)
+            if hit is not None:
+                return hit
+    return None
+
+
+def tiocsti_send(fd: int, text: str, char_delay: float = 0.0005) -> None:
+    for b in text.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        if char_delay > 0:
+            time.sleep(char_delay)
+
+
+def is_shell_idle(fd: int, shell_pid: int) -> bool:
+    try:
+        shell_pgid = os.getpgid(shell_pid)
+        fg = os.tcgetpgrp(fd)
+    except OSError:
+        return True
+    if fg != shell_pgid:
+        return False
+    cf = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
+    if cf.is_file():
+        try:
+            kids = cf.read_text().split()
+            if kids:
+                for k in kids:
+                    try:
+                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                        if kc in ("less", "more", "pager"):
+                            tiocsti_send(fd, "q", 0.0)
+                    except OSError:
+                        pass
+                return False
+        except OSError:
+            pass
+    wf = pathlib.Path(f"/proc/{shell_pid}/wchan")
+    if wf.is_file():
+        try:
+            if "wait" in wf.read_text().strip():
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def wait_shell_idle(fd: int, shell_pid: int, timeout: float) -> None:
+    deadline = time.time() + timeout
+    streak = 0
+    while time.time() < deadline:
+        if not pathlib.Path(f"/proc/{shell_pid}").exists():
+            return
+        if is_shell_idle(fd, shell_pid):
+            streak += 1
+            if streak >= 3:
+                return
+        else:
+            streak = 0
+        time.sleep(0.04)
+
+
+def append_history(stmts: list[str]) -> None:
+    clean = [s for s in stmts if s.strip() not in ("exec bash", "history -a && exec bash")]
+    if not clean:
+        return
+    try:
+        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
+            hf.write("\n".join(clean) + "\n")
+        os.chmod("/root/.bash_history", 0o600)
+    except OSError:
+        pass
+
+
+def run_fallback(stmts: list[str]) -> None:
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    env["PAGER"] = "cat"
+    env["SYSTEMD_PAGER"] = "cat"
+    for stmt in stmts:
+        s = stmt.strip()
+        if s in ("exec bash", "history -a && exec bash"):
+            continue
+        res = subprocess.run(["bash", "-e", "-c", stmt], check=False, env=env, cwd="/root")
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+    append_history(stmts)
+
+
+statements = split_statements(script_text)
+if not statements:
+    sys.exit(0)
+
+target = find_target_tty()
+if target is None:
+    run_fallback(statements)
+    sys.exit(0)
+
+fd, _tty_path, shell_pid = target
+sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
+orig_tiocsti: str | None = None
+
+try:
+    if sysctl_path.is_file():
+        try:
+            orig_tiocsti = sysctl_path.read_text().strip()
+            if orig_tiocsti == "0":
+                sysctl_path.write_text("1\n")
+        except OSError:
+            orig_tiocsti = None
+
+    wait_shell_idle(fd, shell_pid, timeout=10.0)
+    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
+    time.sleep(0.04)
+
+    for idx, stmt in enumerate(statements):
+        lines = stmt.splitlines()
+        try:
+            for l_idx, ln in enumerate(lines):
+                tiocsti_send(fd, ln + "\n", char_delay=0.0005)
+                if l_idx + 1 < len(lines):
+                    time.sleep(0.025)
+        except OSError:
+            run_fallback(statements[idx:])
+            break
+
+        if "exec bash" in stmt:
+            time.sleep(0.45)
+            wait_shell_idle(fd, shell_pid, timeout=10.0)
+        else:
+            time.sleep(0.10)
+            wait_shell_idle(fd, shell_pid, timeout=stmt_timeout)
+            time.sleep(0.05)
+
+    append_history(statements)
+finally:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if orig_tiocsti == "0" and sysctl_path.is_file():
+        try:
+            sysctl_path.write_text("0\n")
+        except OSError:
+            pass
+PYTHON
+}
+
+# Renders __TOKEN__=value replacements on stdin and executes the resulting manual
+# commands live inside the target VM's open VNC/GUI terminal (or via fallback bash
+# when no interactive local root shell is open or --fast-silent is set).
+#
+# Usage:
+#   tty_run_node [--detached <tag> <reconnect_sec>] [--timeout <stmt_sec>] <node> ["__K__=V" ...] <<'EOF'
+#   ...
+#   EOF
+tty_run_node() {
+    local detached_tag=""
+    local reconnect_sec=90
+    local stmt_timeout=600
+
+    while (($# > 0)); do
+        case "$1" in
+            --detached)
+                detached_tag="$2"
+                reconnect_sec="${3:-90}"
+                shift 3
+                ;;
+            --timeout)
+                stmt_timeout="$2"
+                shift 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    local node="$1"
+    shift || true
+
+    local raw_script
+    raw_script="$(cat)"
+
+    local kv tok val
+    for kv in "$@"; do
+        tok="${kv%%=*}"
+        val="${kv#*=}"
+        raw_script="${raw_script//"$tok"/$val}"
+    done
+
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+        local batch_script
+        batch_script="$(sed '/^[[:space:]]*history -a && exec bash[[:space:]]*$/d; /^[[:space:]]*exec bash[[:space:]]*$/d' <<<"$raw_script")"
+        if [[ -n "$detached_tag" ]]; then
+            ssh_run_detached "$node" "$detached_tag" "$reconnect_sec" <<<"$batch_script"
+        else
+            ssh_run_root "$node" <<<"$batch_script"
+        fi
+        return $?
+    fi
+
+    local ctrl_tty="" is_control="0"
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        is_control="1"
+        ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+    fi
+
+    local script_b64 worker_py
+    script_b64="$(printf '%s\n' "$raw_script" | base64 -w0)"
+    worker_py="$(emit_tty_worker_py)"
+
+    if [[ -z "$detached_tag" ]]; then
+        ssh_run_root "$node" \
+            "WORKER_PY=${worker_py}" \
+            "SCRIPT_B64=${script_b64}" \
+            "STMT_TIMEOUT=${stmt_timeout}" \
+            "IS_CONTROL=${is_control}" \
+            "SKIP_TTY=${ctrl_tty}" <<'EOF'
+if ! command -v python3 >/dev/null 2>&1; then
+    sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
+fi
+python3 -c "$WORKER_PY"
+EOF
+        return $?
+    fi
+
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        tty_run_node --timeout "$stmt_timeout" "$node" <<<"$raw_script"
+        return $?
+    fi
+
+    ssh_run_root "$node" \
+        "TAG=${detached_tag}" \
+        "WORKER_PY=${worker_py}" \
+        "SCRIPT_B64=${script_b64}" \
+        "STMT_TIMEOUT=${stmt_timeout}" <<'EOF'
+if ! command -v python3 >/dev/null 2>&1; then
+    sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
+fi
+
+rpy="/tmp/.poks_tty_${TAG}.py"
+rscript="/tmp/.poks_tty_${TAG}.sh"
+rlog="/tmp/.poks_tty_${TAG}.log"
+rdone="/tmp/.poks_tty_${TAG}.done"
+rm -f -- "$rpy" "$rscript" "$rlog" "$rdone"
+
+printf '%s\n' "$WORKER_PY" >"$rpy"
+chmod 700 "$rpy"
+
+cat >"$rscript" <<DET_EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+export SCRIPT_B64='${SCRIPT_B64}'
+export STMT_TIMEOUT='${STMT_TIMEOUT}'
+export IS_CONTROL='0'
+export SKIP_TTY=''
+on_exit() {
+    local rc=\$?
+    if ((rc == 0)); then
+        echo OK >"${rdone}"
+    else
+        echo "ERR:\${rc}" >"${rdone}"
+    fi
+}
+trap on_exit EXIT
+sleep 1
+python3 "${rpy}"
+DET_EOF
+chmod 700 "$rscript"
+nohup bash "$rscript" >"$rlog" 2>&1 </dev/null &
+EOF
+
+    sleep 3
+    if [[ "$node" == "hq-cli" ]]; then
+        HQCLI_LIVE_IP="$IP_HQCLI"
+    fi
+    invalidate_node_auth "$node"
+    wait_node_ssh "$node" "$reconnect_sec"
+
+    local elapsed=0 status=""
+    while ((elapsed < reconnect_sec)); do
+        status="$(ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' || true
+rdone="/tmp/.poks_tty_${TAG}.done"
+if [[ -f "$rdone" ]]; then
+    cat "$rdone"
+fi
+EOF
+)"
+        if [[ "$status" == "OK" ]]; then
+            ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' >/dev/null 2>&1 || true
+rm -f -- "/tmp/.poks_tty_${TAG}.py" "/tmp/.poks_tty_${TAG}.sh" "/tmp/.poks_tty_${TAG}.log" "/tmp/.poks_tty_${TAG}.done"
+EOF
+            return 0
+        elif [[ "$status" == ERR:* ]]; then
+            log_err "Живая транзакция '${detached_tag}' на '${node}' завершилась с ошибкой (${status}):"
+            ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' >&2 || true
+cat "/tmp/.poks_tty_${TAG}.log" 2>/dev/null || true
+rm -f -- "/tmp/.poks_tty_${TAG}.py" "/tmp/.poks_tty_${TAG}.sh" "/tmp/.poks_tty_${TAG}.log" "/tmp/.poks_tty_${TAG}.done"
+EOF
+            return 1
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+
+    die "Таймаут завершения живой транзакции '${detached_tag}' на '${node}'"
+}
+
 # Ensures Additional.iso is mounted or staged on Control Node when relay is needed.
 ensure_control_iso_mount() {
-    local mnt="/mnt/poks_iso"
+    local mnt="/mnt/iso"
     if [[ -f "${mnt}/compose.yaml" && -f "${mnt}/web/dump.sql" ]]; then
         printf '%s' "$mnt"
         return 0
@@ -510,19 +1044,17 @@ ensure_control_iso_mount() {
     printf '%s' "$mnt"
 }
 
-# Stages `web/` (dump.sql, index.php, logo.png) onto HQ-SRV:/root/Additional_web
+# Stages `web/` (dump.sql, index.php, logo.png) onto HQ-SRV:/mnt/iso/web
 stage_web_assets_to_hqsrv() {
     local has_local
     has_local="$(ssh_run_root hq-srv <<'EOF'
-mkdir -p /mnt/iso /root/Additional_web
-if [[ -f /mnt/iso/web/dump.sql ]]; then
-    cp -f /mnt/iso/web/* /root/Additional_web/
+mkdir -p /mnt/iso
+if [[ -f /mnt/iso/web/dump.sql && -f /mnt/iso/web/index.php ]]; then
     echo "READY"
     exit 0
 fi
 if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
     if [[ -f /mnt/iso/web/dump.sql ]]; then
-        cp -f /mnt/iso/web/* /root/Additional_web/
         echo "READY"
         exit 0
     fi
@@ -530,32 +1062,27 @@ if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
 fi
 if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/iso 2>/dev/null; then
     if [[ -f /mnt/iso/web/dump.sql ]]; then
-        cp -f /mnt/iso/web/* /root/Additional_web/
         echo "READY"
         exit 0
     fi
-fi
-if [[ -f /root/Additional_web/dump.sql && -f /root/Additional_web/index.php ]]; then
-    echo "READY"
-    exit 0
 fi
 echo "NEED_RELAY"
 EOF
 )"
     if [[ "$has_local" == "READY" ]]; then
-        log_ok "Файлы web/* обнаружены локально на HQ-SRV"
+        log_ok "Файлы /mnt/iso/web/* обнаружены локально на HQ-SRV"
         return 0
     fi
 
-    log_info "Передача каталога web/* (21 КБ) из Additional.iso на HQ-SRV..."
+    log_info "Подготовка каталога /mnt/iso/web/* (21 КБ) из Additional.iso на HQ-SRV..."
     local mnt
     mnt="$(ensure_control_iso_mount)"
     tar -C "${mnt}/web" -cf - . \
-        | ssh_pipe_root hq-srv "mkdir -p /root/Additional_web && tar -C /root/Additional_web -xf - && test -f /root/Additional_web/dump.sql && test -f /root/Additional_web/index.php"
-    log_ok "Каталог web/* доставлен на HQ-SRV"
+        | ssh_pipe_root hq-srv "mkdir -p /mnt/iso/web && tar -C /mnt/iso/web -xf - && test -f /mnt/iso/web/dump.sql && test -f /mnt/iso/web/index.php"
+    log_ok "Каталог /mnt/iso/web/* готов на HQ-SRV"
 }
 
-# Stages `compose.yaml` + `docker/*.tar` onto BR-SRV:/mnt/iso (or /root/Additional_docker)
+# Stages `compose.yaml` + `docker/*.tar` onto BR-SRV:/mnt/iso
 stage_docker_assets_to_brsrv() {
     local status
     status="$(ssh_run_root br-srv "ISO_URL=${ISO_URL}" <<'EOF'
@@ -577,10 +1104,6 @@ if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/i
         exit 0
     fi
 fi
-if [[ -f /root/Additional_docker/compose.yaml && -f /root/Additional_docker/docker/site_latest.tar ]]; then
-    echo "READY:/root/Additional_docker"
-    exit 0
-fi
 if wget --no-hsts --spider -q -T 5 -t 1 "$ISO_URL" 2>/dev/null; then
     wget --no-hsts -q -O /root/Additional.iso "$ISO_URL"
     mount -o loop,ro /root/Additional.iso /mnt/iso
@@ -593,14 +1116,14 @@ echo "NEED_RELAY"
 EOF
 )"
     if [[ "$status" == READY:* ]]; then
-        log_ok "Образы Docker и compose.yaml готовы на BR-SRV (${status#READY:})"
+        log_ok "Образы Docker и compose.yaml готовы на BR-SRV (/mnt/iso)"
         return 0
     fi
 
-    log_info "Потоковая передача compose.yaml и docker/*.tar с ${CONTROL_NODE} на BR-SRV..."
+    log_info "Потоковая подготовка /mnt/iso (compose.yaml и docker/*.tar) на BR-SRV..."
     local mnt
     mnt="$(ensure_control_iso_mount)"
     tar -C "$mnt" -cf - compose.yaml docker/mariadb_latest.tar docker/site_latest.tar \
-        | ssh_pipe_root br-srv "mkdir -p /root/Additional_docker && tar -C /root/Additional_docker -xf - && test -f /root/Additional_docker/compose.yaml && test -f /root/Additional_docker/docker/site_latest.tar && test -f /root/Additional_docker/docker/mariadb_latest.tar"
-    log_ok "Docker-артефакты доставлены на BR-SRV"
+        | ssh_pipe_root br-srv "mkdir -p /mnt/iso && tar -C /mnt/iso -xf - && test -f /mnt/iso/compose.yaml && test -f /mnt/iso/docker/site_latest.tar && test -f /mnt/iso/docker/mariadb_latest.tar"
+    log_ok "Docker-артефакты готовы в /mnt/iso на BR-SRV"
 }

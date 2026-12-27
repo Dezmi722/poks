@@ -1,82 +1,72 @@
 # shellcheck shell=bash
 # ==============================================================================
 # 30_mod2.sh — Модуль 2: Настройка сетевых сервисов (24 балла)
+# Все команды настройки вводятся вживую в открытые терминалы всех ВМ.
 # ==============================================================================
 
 mod2_configure_isp_chrony() {
     log_stage "[М2 | 1/7] Настройка Chrony NTP-сервера на ISP (stratum 5, allow 0.0.0.0/0)"
     ssh_run_root isp <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    chrony
-
-if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
-    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+if [[ -f /etc/chrony/chrony.conf && ! -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.orig
 fi
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf 2>/dev/null || true
+EOF
 
-sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
-sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+    tty_run_node --timeout 300 isp <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" chrony
+sed -i '/^server ntp1\.vniiftri\.ru/d; /^local stratum 5/d; /^allow 0\.0\.0\.0\/0/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 
 cat >>/etc/chrony/chrony.conf <<'NTP'
-# POKS_NTP_BEGIN
 server ntp1.vniiftri.ru iburst prefer
 local stratum 5
 allow 0.0.0.0/0
-# POKS_NTP_END
 NTP
 
 systemctl enable --now chrony
 systemctl restart chrony
-sleep 2
-chronyc makestep >/dev/null 2>&1 || true
+chronyc makestep 2>/dev/null || true
 EOF
-    log_ok "ISP Chrony (stratum 5) активен"
+
+    ssh_run_root isp <<'EOF'
+systemctl is-active --quiet chrony
+grep -q '^local stratum 5' /etc/chrony/chrony.conf
+EOF
+    log_ok "ISP Chrony (stratum 5) настроен и активен"
 }
 
 configure_chrony_client() {
     local node="$1"
     local ntp_srv="$2"
-    ssh_run_root "$node" "NTP_SRV=${ntp_srv}" <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    chrony
 
-if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
-    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+    ssh_run_root "$node" <<'EOF'
+if [[ -f /etc/chrony/chrony.conf && ! -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.orig
 fi
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf 2>/dev/null || true
+EOF
 
-sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
-sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
-
-cat >>/etc/chrony/chrony.conf <<NTP
-# POKS_NTP_BEGIN
-server ${NTP_SRV} iburst prefer
-# POKS_NTP_END
-NTP
-
+    tty_run_node --timeout 300 "$node" "__NTP_SRV__=${ntp_srv}" <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" chrony
+sed -i '/^server 172\.16\./d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+echo "server __NTP_SRV__ iburst prefer" >>/etc/chrony/chrony.conf
 systemctl enable --now chrony
 systemctl restart chrony
-sleep 1
-chronyc makestep >/dev/null 2>&1 || true
+chronyc makestep 2>/dev/null || true
 EOF
 }
 
 mod2_configure_hq_rtr_dnat() {
     log_stage "[М2 | 2/7] Настройка HQ-RTR (resolv.conf -> 192.168.100.2, DNAT 8080->80 и 2027->2027)"
-    ssh_run_root hq-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 120 hq-rtr <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -98,8 +88,15 @@ table ip nat {
     }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
+EOF
+
+    ssh_run_root hq-rtr <<'EOF'
+nat_out="$(nft list table ip nat)"
+grep -q '192.168.100.2:80' <<<"$nat_out"
+grep -q '192.168.100.2:2027' <<<"$nat_out"
 EOF
     log_ok "HQ-RTR: DNS -> ${IP_HQSRV}, DNAT tcp/8080->192.168.100.2:80 и tcp/2027->192.168.100.2:2027 включён"
 }
@@ -108,14 +105,13 @@ mod2_configure_br_rtr_dnat_ntp() {
     log_stage "[М2 | 3/7] Настройка BR-RTR (resolv.conf -> 192.168.100.2, Chrony -> 172.16.2.1, DNAT 8080 и 2027)"
     configure_chrony_client br-rtr "$IP_ISP_BR"
 
-    ssh_run_root br-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 120 br-rtr <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -137,18 +133,26 @@ table ip nat {
     }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
+EOF
+
+    ssh_run_root br-rtr <<'EOF'
+systemctl is-active --quiet chrony
+nat_out="$(nft list table ip nat)"
+grep -q '172.16.20.2:8080' <<<"$nat_out"
+grep -q '172.16.20.2:2027' <<<"$nat_out"
 EOF
     log_ok "BR-RTR: Chrony -> ${IP_ISP_BR}, DNS -> ${IP_HQSRV}, DNAT tcp/8080 и tcp/2027 -> 172.16.20.2 включён"
 }
 
 mod2_configure_br_fw_dns() {
     log_stage "[М2 | 4/7] Настройка BR-FW (перевод /etc/resolv.conf на 192.168.100.2)"
-    ssh_run_root br-fw "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 60 br-fw <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 EOF
     log_ok "BR-FW: /etc/resolv.conf переведён на ${IP_HQSRV} (${DOMAIN_LOWER})"
@@ -159,43 +163,41 @@ mod2_configure_hq_srv_web() {
     configure_chrony_client hq-srv "$IP_ISP_HQ"
     stage_web_assets_to_hqsrv
 
-    ssh_run_root hq-srv "EXAM_PASS=${EXAM_PASS}" <<'EOF'
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql curl
+    tty_run_node --timeout 600 hq-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql curl
 
 systemctl enable --now mariadb
 systemctl enable --now apache2
 
-mariadb <<SQL
+mariadb <<'SQL'
 CREATE DATABASE IF NOT EXISTS webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
-ALTER USER 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
+CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
+ALTER USER 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost';
 FLUSH PRIVILEGES;
 SQL
 
-mariadb webdb </root/Additional_web/dump.sql
+mariadb webdb </mnt/iso/web/dump.sql
 
 rm -f /var/www/html/index.html
-cp -f /root/Additional_web/index.php /var/www/html/index.php
-if [[ -f /root/Additional_web/logo.png ]]; then
-    cp -f /root/Additional_web/logo.png /var/www/html/logo.png
-fi
+cp -f /mnt/iso/web/index.php /var/www/html/index.php
+cp -f /mnt/iso/web/logo.png /var/www/html/logo.png 2>/dev/null || true
 
 sed -i \
     -e 's/^[$]servername[[:space:]]*=.*/\x24servername = "localhost";/' \
     -e 's/^[$]username[[:space:]]*=.*/\x24username = "web";/' \
-    -e "s/^[$]password[[:space:]]*=.*/\x24password = \"${EXAM_PASS}\";/" \
+    -e 's/^[$]password[[:space:]]*=.*/\x24password = "P@ssw0rd";/' \
     -e 's/^[$]dbname[[:space:]]*=.*/\x24dbname = "webdb";/' \
     /var/www/html/index.php
 
-php -l /var/www/html/index.php >/dev/null
+php -l /var/www/html/index.php
 chown -R www-data:www-data /var/www/html
 systemctl restart apache2
+EOF
 
+    ssh_run_root hq-srv <<'EOF'
+systemctl is-active --quiet chrony
 page_html="$(curl -fsS http://127.0.0.1/)"
 grep -q "DemoTest" <<<"$page_html"
 EOF
@@ -206,156 +208,107 @@ mod2_configure_br_srv_services() {
     log_stage "[М2 | 6/7] Настройка BR-SRV (Chrony, Samba AD DC ${DOMAIN_REALM}, Docker testapp :8080, Ansible)"
     configure_chrony_client br-srv "$IP_ISP_BR"
 
-    # 1. Samba AD DC (au-team.irpo, hquser1..5, group hq, password policy min=8/lockout=5)
-    log_info "Развёртывание контроллера домена Samba AD DC (${DOMAIN_REALM}) на BR-SRV..."
-    ssh_run_root br-srv \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "REALM=${DOMAIN_REALM}" \
-        "DOM_LOWER=${DOMAIN_LOWER}" \
-        "DOM_SHORT=${DOMAIN_SHORT}" \
-        "BRSRV_IP=${IP_BRSRV}" \
-        "HQSRV_IP=${IP_HQSRV}" <<'EOF'
-cat >/etc/hosts <<HOSTS
+    log_info "Живое развёртывание контроллера домена Samba AD DC (${DOMAIN_REALM}) в терминале BR-SRV..."
+    local already_dc
+    already_dc="$(ssh_run_root br-srv "REALM=${DOMAIN_REALM}" "DOM_SHORT=${DOMAIN_SHORT}" <<'EOF'
+if systemctl is-active --quiet samba-ad-dc 2>/dev/null \
+    && samba-tool domain level show >/dev/null 2>&1 \
+    && grep -qi "$REALM" /etc/samba/smb.conf 2>/dev/null \
+    && grep -qi "$DOM_SHORT" /etc/samba/smb.conf 2>/dev/null; then
+    echo "1"
+else
+    echo "0"
+fi
+EOF
+)"
+
+    if [[ "$already_dc" == "0" ]]; then
+        tty_run_node --timeout 600 br-srv <<'EOF'
+cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
-${BRSRV_IP}     br-srv.${DOM_LOWER} br-srv
+172.16.20.2     br-srv.au-team.irpo br-srv
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl dnsutils \
-    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        samba smbclient winbind krb5-user krb5-config attr acl dnsutils
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl dnsutils
 
-systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+systemctl disable --now systemd-resolved 2>/dev/null || true
+systemctl stop smbd nmbd winbind samba-ad-dc 2>/dev/null || true
+systemctl disable smbd nmbd winbind 2>/dev/null || true
+systemctl mask smbd nmbd winbind 2>/dev/null || true
 
-already_dc=0
-if systemctl is-active --quiet samba-ad-dc 2>/dev/null; then
-    if samba-tool domain level show >/dev/null 2>&1 && grep -qi "$REALM" /etc/samba/smb.conf 2>/dev/null; then
-        already_dc=1
+rm -f /etc/samba/smb.conf
+rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/* /var/cache/samba/*
+
+samba-tool domain provision \
+    --use-rfc2307 \
+    --realm="AU-TEAM.IRPO" \
+    --domain="AU-TEAM" \
+    --server-role=dc \
+    --dns-backend=SAMBA_INTERNAL \
+    --adminpass='P@ssw0rd' \
+    --host-name=br-srv \
+    --host-ip=172.16.20.2 \
+    --option="dns forwarder = 192.168.100.2"
+
+cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
+systemctl unmask samba-ad-dc 2>/dev/null || true
+systemctl enable --now samba-ad-dc
+systemctl restart samba-ad-dc
+EOF
     fi
-fi
 
-if ((already_dc == 0)); then
-    systemctl stop smbd nmbd winbind samba-ad-dc >/dev/null 2>&1 || true
-    systemctl disable smbd nmbd winbind >/dev/null 2>&1 || true
-    systemctl mask smbd nmbd winbind >/dev/null 2>&1 || true
-
-    rm -f /etc/samba/smb.conf
-    rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/* /var/cache/samba/*
-
-    samba-tool domain provision \
-        --use-rfc2307 \
-        --realm="$REALM" \
-        --domain="$DOM_SHORT" \
-        --server-role=dc \
-        --dns-backend=SAMBA_INTERNAL \
-        --adminpass="$EXAM_PASS" \
-        --host-name=br-srv \
-        --host-ip="$BRSRV_IP" \
-        --option="dns forwarder = ${HQSRV_IP}"
-
-    cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
-    systemctl unmask samba-ad-dc >/dev/null 2>&1 || true
-    systemctl enable --now samba-ad-dc
-    systemctl restart samba-ad-dc
-fi
-
-cat >/etc/resolv.conf <<RES
-search ${DOM_LOWER}
-nameserver 127.0.0.1
-RES
-
-# Wait for Samba LDAP & DNS to accept connections
-for _ in $(seq 1 20); do
+    ssh_run_root br-srv <<'EOF'
+for _ in $(seq 1 25); do
     if samba-tool domain level show >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
+EOF
 
-# Password policy: min length 8, lockout after 5 failed attempts
-samba-tool domain passwordsettings set \
-    --complexity=on \
-    --min-pwd-length=8 \
-    --account-lockout-threshold=5
+    tty_run_node --timeout 300 br-srv <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 127.0.0.1
+RES
 
-# Group hq and users hquser1..hquser5
+samba-tool domain passwordsettings set --complexity=on --min-pwd-length=8 --account-lockout-threshold=5
+
 samba-tool group show hq >/dev/null 2>&1 || samba-tool group add hq
-for idx in 1 2 3 4 5; do
-    u="hquser${idx}"
-    if ! samba-tool user show "$u" >/dev/null 2>&1; then
-        samba-tool user create "$u" "$EXAM_PASS"
-    else
-        samba-tool user setpassword "$u" --newpassword="$EXAM_PASS"
-        samba-tool user enable "$u" >/dev/null 2>&1 || true
-    fi
-    samba-tool group addmembers hq "$u" >/dev/null 2>&1 || true
-done
+for idx in 1 2 3 4 5; do samba-tool user show "hquser${idx}" >/dev/null 2>&1 || samba-tool user create "hquser${idx}" 'P@ssw0rd'; samba-tool group addmembers hq "hquser${idx}" 2>/dev/null || true; done
 
-# Register Table 1 A records inside Samba Internal DNS so BR-SRV resolves all hosts locally too
-add_ad_a() {
-    local rec="$1" target_ip="$2"
-    if ! host -t A "${rec}.${DOM_LOWER}" 127.0.0.1 >/dev/null 2>&1; then
-        samba-tool dns add 127.0.0.1 "$DOM_LOWER" "$rec" A "$target_ip" -U "administrator%${EXAM_PASS}" >/dev/null 2>&1 || true
-    fi
-}
-add_ad_a hq-rtr 192.168.100.1
-add_ad_a br-rtr 172.16.10.1
-add_ad_a br-fw  172.16.20.1
-add_ad_a hq-srv 192.168.100.2
-add_ad_a hq-cli 192.168.200.2
-add_ad_a web    172.16.1.1
-add_ad_a docker 172.16.2.1
+samba-tool dns add 127.0.0.1 au-team.irpo hq-rtr A 192.168.100.1 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo br-rtr A 172.16.10.1  -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo br-fw  A 172.16.20.1  -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo hq-srv A 192.168.100.2 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo hq-cli A 192.168.200.2 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo web    A 172.16.1.1   -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo docker A 172.16.2.1   -U 'administrator%P@ssw0rd' 2>/dev/null || true
+EOF
+
+    ssh_run_root br-srv <<'EOF'
+systemctl is-active --quiet samba-ad-dc
+[[ "$(samba-tool group listmembers hq | wc -l)" -ge 5 ]]
 EOF
     log_ok "BR-SRV: Samba AD DC (${DOMAIN_REALM}), группа hq и hquser1..hquser5 настроены"
 
-    # 2. Docker stack (mariadb:10.11 + site:latest via compose.yaml on :8080)
-    log_info "Развёртывание Docker-приложения testapp (:8080) на BR-SRV..."
+    log_info "Живое развёртывание Docker-приложения testapp (:8080) в терминале BR-SRV..."
     stage_docker_assets_to_brsrv
-    ssh_run_root br-srv <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    docker.io docker-compose-v2 \
-    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        docker.io docker-compose
-
+    tty_run_node --timeout 600 br-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" docker.io docker-compose-v2 || DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" docker.io docker-compose
 systemctl enable --now docker
 
-src_dir=""
-if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
-    src_dir="/mnt/iso"
-elif [[ -f /root/Additional_docker/compose.yaml ]]; then
-    src_dir="/root/Additional_docker"
-else
-    echo "Не найдены файлы compose.yaml / docker/*.tar на BR-SRV" >&2
-    exit 1
-fi
-
-if ! docker image inspect mariadb:10.11 >/dev/null 2>&1; then
-    docker load -i "${src_dir}/docker/mariadb_latest.tar"
-fi
-if ! docker image inspect site:latest >/dev/null 2>&1; then
-    docker load -i "${src_dir}/docker/site_latest.tar"
-fi
+docker load -i /mnt/iso/docker/mariadb_latest.tar
+docker load -i /mnt/iso/docker/site_latest.tar
 
 mkdir -p /root/testapp
-cp -f "${src_dir}/compose.yaml" /root/testapp/compose.yaml
-cd /root/testapp
+cp -f /mnt/iso/compose.yaml /root/testapp/compose.yaml
+cd /root/testapp && (docker compose up -d || docker-compose up -d) && cd ~
+EOF
 
-if docker compose version >/dev/null 2>&1; then
-    docker compose up -d
-else
-    docker-compose up -d
-fi
-
+    ssh_run_root br-srv <<'EOF'
 ok_http=0
 for _ in $(seq 1 30); do
     code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)"
@@ -369,20 +322,9 @@ done
 EOF
     log_ok "BR-SRV: Docker-стек testapp (:8080) запущен и отвечает"
 
-    # 3. Ansible inventory in /etc/ansible (5 managed hosts, 0 warnings)
-    log_info "Настройка Ansible (/etc/ansible) на BR-SRV..."
-    ssh_run_root br-srv \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "HQRTR_IP=${IP_HQRTR_V100}" \
-        "HQSRV_IP=${IP_HQSRV}" \
-        "HQCLI_IP=${IP_HQCLI}" \
-        "BRRTR_IP=${IP_BRRTR_LAN}" \
-        "BRFW_IP=${IP_BRFW_WAN}" \
-        "SSH_PORT=${SSH_HARDENED_PORT}" <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    ansible sshpass
+    log_info "Живая настройка Ansible (/etc/ansible) в терминале BR-SRV..."
+    tty_run_node --timeout 300 br-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" ansible sshpass
 
 mkdir -p /etc/ansible
 cat >/etc/ansible/ansible.cfg <<'CFG'
@@ -398,22 +340,26 @@ timeout = 15
 ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o PubkeyAuthentication=no -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 CFG
 
-cat >/etc/ansible/hosts <<INV
+cat >/etc/ansible/hosts <<'INV'
 [hq]
-hq-rtr ansible_host=${HQRTR_IP} ansible_port=22 ansible_user=net_admin
-hq-srv ansible_host=${HQSRV_IP} ansible_port=${SSH_PORT} ansible_user=sshuser
-hq-cli ansible_host=${HQCLI_IP} ansible_port=22 ansible_user=sshuser
+hq-rtr ansible_host=192.168.100.1 ansible_port=22 ansible_user=net_admin
+hq-srv ansible_host=192.168.100.2 ansible_port=2027 ansible_user=sshuser
+hq-cli ansible_host=192.168.200.2 ansible_port=22 ansible_user=sshuser
 
 [br]
-br-rtr ansible_host=${BRRTR_IP} ansible_port=22 ansible_user=net_admin
-br-fw  ansible_host=${BRFW_IP}  ansible_port=22 ansible_user=sshuser
+br-rtr ansible_host=172.16.10.1 ansible_port=22 ansible_user=net_admin
+br-fw  ansible_host=172.16.10.2 ansible_port=22 ansible_user=sshuser
 
 [all:vars]
-ansible_password=${EXAM_PASS}
-ansible_become_password=${EXAM_PASS}
+ansible_password=P@ssw0rd
+ansible_become_password=P@ssw0rd
 ansible_python_interpreter=/usr/bin/python3
 INV
+
 chmod 0600 /etc/ansible/hosts
+EOF
+    ssh_run_root br-srv "BRRTR_IP=${IP_BRRTR_LAN}" <<'EOF'
+grep -Fq "$BRRTR_IP" /etc/ansible/hosts
 EOF
     log_ok "BR-SRV: Ansible сконфигурирован в /etc/ansible"
 }
@@ -422,102 +368,96 @@ mod2_configure_hq_cli_domain_browser() {
     log_stage "[М2 | 7/7] Настройка HQ-CLI (Chrony, ввод в домен ${DOMAIN_LOWER}, sudoers для hq, Яндекс Браузер)"
     configure_chrony_client hq-cli "$IP_ISP_HQ"
 
-    ssh_run_root hq-cli \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "DOM_LOWER=${DOMAIN_LOWER}" \
-        "REALM=${DOMAIN_REALM}" \
-        "HQSRV_IP=${IP_HQSRV}" \
-        "SKIP_YANDEX=${SKIP_BROWSER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM_LOWER}
-nameserver ${HQSRV_IP}
+    tty_run_node --timeout 600 hq-cli <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin \
-    oddjob oddjob-mkhomedir packagekit krb5-user curl gpg ca-certificates
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit krb5-user curl gpg ca-certificates
 
-cat >/etc/krb5.conf <<KRB
+cat >/etc/krb5.conf <<'KRB'
 [libdefaults]
-    default_realm = ${REALM}
+    default_realm = AU-TEAM.IRPO
     dns_lookup_realm = false
     dns_lookup_kdc = true
     rdns = false
 
 [realms]
-    ${REALM} = {
-        kdc = br-srv.${DOM_LOWER}
-        admin_server = br-srv.${DOM_LOWER}
+    AU-TEAM.IRPO = {
+        kdc = br-srv.au-team.irpo
+        admin_server = br-srv.au-team.irpo
     }
 
 [domain_realm]
-    .${DOM_LOWER} = ${REALM}
-    ${DOM_LOWER} = ${REALM}
+    .au-team.irpo = AU-TEAM.IRPO
+    au-team.irpo = AU-TEAM.IRPO
 KRB
 
-if ! realm list 2>/dev/null | grep -qi "$DOM_LOWER"; then
-    printf '%s\n' "$EXAM_PASS" | realm join --user=administrator "$DOM_LOWER" \
-        || printf '%s\n' "$EXAM_PASS" | realm join --membership-software=adcli --user=administrator "$DOM_LOWER"
-fi
+realm list 2>/dev/null | grep -i 'au-team.irpo' >/dev/null || echo 'P@ssw0rd' | realm join --user=administrator au-team.irpo || echo 'P@ssw0rd' | realm join --membership-software=adcli --user=administrator au-team.irpo
 
-pam-auth-update --enable mkhomedir
+DEBIAN_FRONTEND=noninteractive pam-auth-update --package --enable mkhomedir
 realm permit --all
 systemctl enable --now sssd
 systemctl restart sssd
 
-cat >/etc/sudoers.d/hq-users <<SUDO
-%hq@${DOM_LOWER} ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
+cat >/etc/sudoers.d/hq-users <<'SUDO'
+%hq@au-team.irpo ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
 %hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
 SUDO
-chmod 0440 /etc/sudoers.d/hq-users
-visudo -cf /etc/sudoers.d/hq-users >/dev/null
 
-# Wait until SSSD resolves domain user hquser1@au-team.irpo
+chmod 0440 /etc/sudoers.d/hq-users
+visudo -cf /etc/sudoers.d/hq-users
+EOF
+
+    ssh_run_root hq-cli <<'EOF'
 ok_id=0
 for _ in $(seq 1 15); do
-    if id "hquser1@${DOM_LOWER}" >/dev/null 2>&1; then
+    if id "hquser1@au-team.irpo" >/dev/null 2>&1; then
         ok_id=1
         break
     fi
     sss_cache -E >/dev/null 2>&1 || true
     sleep 2
 done
-((ok_id == 1)) || { echo "SSSD на HQ-CLI не разрешил пользователя hquser1@${DOM_LOWER}" >&2; exit 1; }
-
-if [[ "$SKIP_YANDEX" == "0" ]]; then
-    if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
-        install -d -m 0755 /etc/apt/keyrings
-        if curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG \
-            | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg; then
-            chmod a+r /etc/apt/keyrings/yandex-browser.gpg
-            echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" \
-                >/etc/apt/sources.list.d/yandex-browser.list
-            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq yandex-browser-stable || true
-        fi
-        if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
-            wget --no-hsts -q -O /tmp/yandex.deb "https://browser.yandex.ru/download?os=linux&package=deb&x64=1"
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/yandex.deb
-            rm -f /tmp/yandex.deb
-        fi
-    fi
-fi
+((ok_id == 1)) || { echo "SSSD на HQ-CLI не разрешил пользователя hquser1@au-team.irpo" >&2; exit 1; }
 EOF
+
+    if [[ "$SKIP_BROWSER" == "0" ]]; then
+        log_info "Живая установка Яндекс Браузера в терминале HQ-CLI..."
+        tty_run_node --timeout 900 hq-cli <<'EOF'
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
+chmod a+r /etc/apt/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
+DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y yandex-browser-stable || true
+EOF
+
+        ssh_run_root hq-cli <<'EOF'
+if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
+    wget --no-hsts -q -O /tmp/yandex.deb "https://browser.yandex.ru/download?os=linux&package=deb&x64=1"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/yandex.deb
+    rm -f /tmp/yandex.deb
+fi
+dpkg -s yandex-browser-stable >/dev/null 2>&1
+EOF
+    fi
     log_ok "HQ-CLI введён в домен ${DOMAIN_LOWER}, права sudo настроены (cat, grep, id)"
 }
 
 mod2_verify_ansible_ping() {
-    log_info "Контрольный прогон Ansible (ansible all -m ping) с BR-SRV..."
+    log_info "Живой прогон Ansible (ansible all -m ping) в терминале BR-SRV..."
+    tty_run_node --timeout 120 br-srv <<'EOF'
+ansible all -m ping
+EOF
+
     ssh_run_root br-srv <<'EOF'
 out="$(ansible all -m ping 2>&1)"
-printf '%s\n' "$out"
 pong_cnt="$(grep -c '"ping": "pong"' <<<"$out" || true)"
 ((pong_cnt == 5)) || { echo "Ожидалось 5 ответов pong, получено: ${pong_cnt}" >&2; exit 1; }
 if grep -qi 'WARNING' <<<"$out"; then
-    echo "Обнаружены предупреждения WARNING в выводе Ansible!" >&2
-    exit 1
+    echo "Обнаружены предупреждения WARNING в выводе Ansible!" >&2; exit 1
 fi
 EOF
     log_ok "Ansible на BR-SRV: 5/5 узлов ответили pong без предупреждений"

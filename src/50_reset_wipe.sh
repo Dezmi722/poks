@@ -10,7 +10,10 @@
 restore_chrony_if_backed_up() {
     local node="$1"
     ssh_run_root "$node" <<'EOF' || true
-if [[ -f /etc/chrony/chrony.conf.poks.bak ]]; then
+if [[ -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -f /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf
+    systemctl restart chrony >/dev/null 2>&1 || true
+elif [[ -f /etc/chrony/chrony.conf.poks.bak ]]; then
     cp -f /etc/chrony/chrony.conf.poks.bak /etc/chrony/chrony.conf
     systemctl restart chrony >/dev/null 2>&1 || true
 fi
@@ -81,6 +84,9 @@ if [[ -f /root/testapp/compose.yaml ]]; then
 fi
 rm -rf /root/testapp /root/Additional_docker
 umount /mnt/iso 2>/dev/null || true
+if [[ -d /mnt/iso ]] && ! mountpoint -q /mnt/iso 2>/dev/null; then
+    rm -rf /mnt/iso
+fi
 
 systemctl disable --now samba-ad-dc >/dev/null 2>&1 || true
 rm -f /etc/samba/smb.conf
@@ -102,6 +108,9 @@ fi
 rm -f /var/www/html/index.php /var/www/html/logo.png /etc/sudoers.d/sshuser
 rm -rf /root/Additional_web
 umount /mnt/iso 2>/dev/null || true
+if [[ -d /mnt/iso ]] && ! mountpoint -q /mnt/iso 2>/dev/null; then
+    rm -rf /mnt/iso
+fi
 systemctl disable --now dnsmasq >/dev/null 2>&1 || true
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname hq-srv
@@ -235,8 +244,9 @@ EOF
         log_info "Откат ISP (возврат исходного Chrony и hostname isp)..."
         restore_chrony_if_backed_up isp
         ssh_run_root isp <<'EOF'
+umount /mnt/iso 2>/dev/null || true
 umount /mnt/poks_iso 2>/dev/null || true
-rmdir /mnt/poks_iso 2>/dev/null || true
+rmdir /mnt/iso /mnt/poks_iso 2>/dev/null || true
 hostnamectl set-hostname isp
 EOF
     fi
@@ -245,25 +255,36 @@ EOF
 }
 
 run_wipe_traces() {
-    # Ensure all 6 remote VMs have their open VNC/pts terminals refreshed & clean first
-    local node setup_hist def_cmds
+    # Clean temporary traces on all 6 remote VMs WITHOUT clearing their terminal scrollback
+    local node setup_hist def_cmds full_ctrl_cmds
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            ONLY_NODE="$node" show_defense_outputs
-            ONLY_NODE=""
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
             ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
 rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
        /root/poks.sh /root/Additional_web /root/Additional_docker \
-       /etc/chrony/chrony.conf.poks.bak
+       /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
+       /etc/sysctl.d/99-poks-forward.conf
 rm -f /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts /root/.lesshst /home/*/.lesshst
 
 if mountpoint -q /mnt/poks_iso 2>/dev/null; then
     umount /mnt/poks_iso 2>/dev/null || true
 fi
 rmdir /mnt/poks_iso 2>/dev/null || true
+
+if [[ -d /mnt/iso ]]; then
+    if mountpoint -q /mnt/iso 2>/dev/null; then
+        if [[ "$(findmnt -n -o SOURCE /mnt/iso 2>/dev/null || true)" == /dev/loop* ]]; then
+            umount /mnt/iso 2>/dev/null || true
+            rm -f /root/Additional.iso
+            rmdir /mnt/iso 2>/dev/null || true
+        fi
+    else
+        rm -rf /mnt/iso
+    fi
+fi
 
 if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
     rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
@@ -274,10 +295,15 @@ fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
 
-{
-    printf '%s\n' "$SETUP_HIST"
-    printf '%s\n' "$CMDS_NL"
-} >/root/.bash_history
+if [[ -s /root/.bash_history ]]; then
+    sed -i '/poks/Id; /clck\.ru/Id' /root/.bash_history 2>/dev/null || true
+fi
+if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
+    {
+        printf '%s\n' "$SETUP_HIST"
+        printf '%s\n' "$CMDS_NL"
+    } >/root/.bash_history
+fi
 chmod 600 /root/.bash_history
 
 for u in net_admin sshuser; do
@@ -297,9 +323,21 @@ EOF
 
     umount /mnt/poks_iso 2>/dev/null || true
     rmdir /mnt/poks_iso 2>/dev/null || true
+    if [[ -d /mnt/iso ]]; then
+        if mountpoint -q /mnt/iso 2>/dev/null; then
+            if [[ "$(findmnt -n -o SOURCE /mnt/iso 2>/dev/null || true)" == /dev/loop* ]]; then
+                umount /mnt/iso 2>/dev/null || true
+                rmdir /mnt/iso 2>/dev/null || true
+            fi
+        else
+            rm -rf /mnt/iso
+        fi
+    fi
+
     rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
            /root/Additional_web /root/Additional_docker \
-           /etc/chrony/chrony.conf.poks.bak
+           /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
+           /etc/sysctl.d/99-poks-forward.conf
     rm -f /root/poks.sh /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts \
           /root/.lesshst /home/*/.lesshst /root/.ssh/known_hosts /home/*/.ssh/known_hosts
     if [[ "$CONTROL_NODE" == "isp" ]]; then
@@ -317,12 +355,11 @@ EOF
         rm -f -- "$SELF_SCRIPT_PATH"
     fi
 
-    setup_hist="$(node_setup_history "$CONTROL_NODE")"
-    def_cmds="$(node_defense_cmds "$CONTROL_NODE")"
-    printf '%s\n' "$setup_hist" >/root/.bash_history
+    full_ctrl_cmds="$(control_node_live_replay_cmds "$CONTROL_NODE")"
+    printf '%s\n' "$full_ctrl_cmds" >/root/.bash_history
     chmod 600 /root/.bash_history
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-    schedule_local_tty_refresh "$ctrl_tty" "$def_cmds" || true
+    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" || true
 }

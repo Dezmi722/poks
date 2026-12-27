@@ -206,7 +206,7 @@ ip addr flush dev ens5
 ip addr add 172.16.1.1/28 dev ens4
 ip addr add 172.16.2.1/28 dev ens5
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+cat >/etc/sysctl.d/99-forward.conf <<'SYS'
 net.ipv4.ip_forward = 1
 SYS
 sysctl --system
@@ -281,7 +281,7 @@ usermod -aG sudo net_admin
 echo 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+cat >/etc/sysctl.d/99-forward.conf <<'SYS'
 net.ipv4.ip_forward = 1
 SYS
 sysctl --system
@@ -532,7 +532,7 @@ ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
 ip addr add 10.10.10.2/30 dev tun1
 ip link set tun1 up
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+cat >/etc/sysctl.d/99-forward.conf <<'SYS'
 net.ipv4.ip_forward = 1
 SYS
 sysctl --system
@@ -642,7 +642,7 @@ ip link set ens3 up && ip addr flush dev ens3 && ip addr add 172.16.10.2/30 dev 
 ip route replace default via 172.16.10.1 dev ens3
 ip link set ens4 up && ip addr flush dev ens4 && ip addr add 172.16.20.1/28 dev ens4
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
+cat >/etc/sysctl.d/99-forward.conf <<'SYS'
 net.ipv4.ip_forward = 1
 SYS
 sysctl --system

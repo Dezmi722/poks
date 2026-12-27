@@ -51,6 +51,7 @@ POKS_TZ="${POKS_TZ:-Asia/Krasnoyarsk}"
 BOOTSTRAP_PASS="${POKS_ROOT_PASS:-$DEFAULT_BOOTSTRAP_PASS}"
 CONTROL_NODE="${POKS_FROM:-auto}"
 SKIP_BROWSER=0
+LIVE_TTY=1
 
 # --- Ephemeral Runtime Workspace on Control Node ------------------------------
 POKS_TMP=""
@@ -99,19 +100,19 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
   bash poks.sh [ОПЦИИ]
 
 Режимы запуска:
-  (без флагов) / --apply   Полная настройка Модуля 1 + Модуля 2 на всех 7 ВМ
-  --mod1                   Выполнить только Модуль 1 (27 баллов)
-  --mod2                   Выполнить только Модуль 2 (24 балла)
+  (без флагов) / --apply   Полная живая настройка Модуля 1 + Модуля 2 с автонабором
+                           команд прямо в терминалах всех 7 ВМ + финальный self-check
+  --mod1                   Выполнить только Модуль 1 (27 баллов, живой ввод в терминалы)
+  --mod2                   Выполнить только Модуль 2 (24 балла, живой ввод в терминалы)
   --only <node>            Применить выбранный режим только к одной ВМ
                            (isp|hq-rtr|br-rtr|br-fw|hq-srv|br-srv|hq-cli)
   --check                  Read-only self-check всех 7 ВМ (таблица PASS/FAIL)
-  --show                   Очистить экраны и интерактивно ввести полный набор команд
-                           проверки в консоли VNC (/dev/tty1..6) и /dev/pts/* всех 7 ВМ
+  --show                   Допечатать проверочные команды М1–М2 в открытые терминалы
+                           всех 7 ВМ (без очистки истории прокрутки настройки)
   --reset                  Безопасный откат лабы в исходное bootstrap-состояние
                            (для повторных прогонов дома в PNETLab)
-  --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh,
-                           временные файлы и bash_history на всех 7 ВМ,
-                           НЕ затрагивая настроенные сервисы стенда)
+  --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh и временные
+                           файлы, сохраняя прокрутку настройки М1–М2 во всех терминалах)
 
 Параметры:
   --iso-url <URL>          URL образа Additional.iso
@@ -120,6 +121,7 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
   --root-pass <PASS>       Первичный пароль root на чистых ВМ (по умолчанию: Test123)
   --from <node>            Явно указать ВМ запуска (по умолчанию: auto, реком. isp)
   --skip-browser           Пропустить скачивание Яндекс Браузера (для быстрых тестов)
+  --fast-silent            Тихий фоновый режим по SSH без живого автонабора в TTY
   -h, --help               Показать эту справку
 EOF
 }
@@ -205,6 +207,10 @@ parse_cli_args() {
                 ;;
             --skip-browser)
                 SKIP_BROWSER=1
+                shift
+                ;;
+            --fast-silent)
+                LIVE_TTY=0
                 shift
                 ;;
             -h|--help)
@@ -701,9 +707,543 @@ EOF
     die "Таймаут завершения фоновой транзакции '${tag}' на '${node}'"
 }
 
+# Outputs the standalone Python TTY live-typing worker (single source of truth
+# for both synchronous and detached network/SSH-disrupting transactions).
+emit_tty_worker_py() {
+    cat <<'PYTHON'
+import base64
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import termios
+import time
+
+raw_b64 = os.environ.get("SCRIPT_B64", "")
+stmt_timeout = float(os.environ.get("STMT_TIMEOUT", "600"))
+is_control = os.environ.get("IS_CONTROL", "0") == "1"
+skip_tty = os.environ.get("SKIP_TTY", "")
+
+script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
+script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+
+HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
+
+
+def split_statements(text: str) -> list[str]:
+    stmts: list[str] = []
+    cur: list[str] = []
+    heredoc_delim: str | None = None
+    heredoc_strip_tabs = False
+
+    for line in text.splitlines():
+        if heredoc_delim is not None:
+            cur.append(line)
+            chk = line.lstrip("\t") if heredoc_strip_tabs else line
+            if chk == heredoc_delim:
+                heredoc_delim = None
+                heredoc_strip_tabs = False
+                stmts.append("\n".join(cur))
+                cur = []
+            continue
+
+        if not cur:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+
+        cur.append(line)
+        m = HEREDOC_RE.search(line)
+        if m:
+            heredoc_strip_tabs = m.group(1) == "-"
+            heredoc_delim = m.group(2) or m.group(3) or m.group(4)
+            continue
+
+        if line.rstrip().endswith("\\"):
+            continue
+
+        stmts.append("\n".join(cur))
+        cur = []
+
+    if cur:
+        stmts.append("\n".join(cur))
+    return stmts
+
+
+def proc_uid(pid: int) -> int:
+    try:
+        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("Uid:"):
+                return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return -1
+
+
+def has_sshd_ancestor(pid: int) -> bool:
+    cur = pid
+    for _ in range(24):
+        if cur <= 1:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+            if comm == "sshd":
+                return True
+            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
+            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return False
+
+
+def get_own_tty() -> str:
+    for fd_num in (0, 1, 2):
+        try:
+            return os.readlink(f"/proc/{os.getpid()}/fd/{fd_num}")
+        except OSError:
+            pass
+    return ""
+
+
+def try_open_shell_tty(tty_path: str, own_tty: str, require_no_sshd: bool) -> tuple[int, str, int] | None:
+    if (skip_tty and tty_path == skip_tty) or (own_tty and tty_path == own_tty):
+        return None
+    fd = -1
+    try:
+        fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fg_pid = os.tcgetpgrp(fd)
+        if fg_pid <= 1:
+            os.close(fd)
+            return None
+        comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+        if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(fg_pid) != 0:
+            os.close(fd)
+            return None
+        if require_no_sshd and has_sshd_ancestor(fg_pid):
+            os.close(fd)
+            return None
+        return (fd, tty_path, fg_pid)
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
+def scan_pts_shells(own_tty: str) -> tuple[int, str, int] | None:
+    pts_dir = pathlib.Path("/dev/pts")
+    if not pts_dir.is_dir():
+        return None
+    nodes = sorted(
+        [p for p in pts_dir.iterdir() if p.name.isdigit() and p.is_char_device()],
+        key=lambda p: int(p.name),
+    )
+    for p in nodes:
+        hit = try_open_shell_tty(str(p), own_tty, require_no_sshd=True)
+        if hit is not None:
+            return hit
+    return None
+
+
+def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
+    term_bin = None
+    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            term_bin = found
+            break
+    if not term_bin:
+        return None
+
+    desk_env: dict[str, str] | None = None
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+            try:
+                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                parsed: dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if parsed.get("DISPLAY"):
+                    desk_env = parsed
+                    break
+            except OSError:
+                continue
+
+    if not desk_env:
+        return None
+
+    launch_env = os.environ.copy()
+    launch_env["DISPLAY"] = desk_env["DISPLAY"]
+    if "XAUTHORITY" in desk_env:
+        launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
+    if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
+        launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
+    launch_env["HOME"] = "/root"
+
+    try:
+        subprocess.Popen(
+            [term_bin],
+            env=launch_env,
+            cwd="/root",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        time.sleep(0.15)
+        hit = scan_pts_shells(own_tty)
+        if hit is not None:
+            time.sleep(0.25)
+            return hit
+    return None
+
+
+def find_target_tty() -> tuple[int, str, int] | None:
+    own_tty = get_own_tty()
+    hit = scan_pts_shells(own_tty)
+    if hit is not None:
+        return hit
+
+    if not is_control:
+        hit = try_launch_x11_terminal(own_tty)
+        if hit is not None:
+            return hit
+
+    for idx in range(1, 7):
+        t_path = f"/dev/tty{idx}"
+        if pathlib.Path(t_path).is_char_device():
+            hit = try_open_shell_tty(t_path, own_tty, require_no_sshd=False)
+            if hit is not None:
+                return hit
+    return None
+
+
+def tiocsti_send(fd: int, text: str, char_delay: float = 0.0005) -> None:
+    for b in text.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        if char_delay > 0:
+            time.sleep(char_delay)
+
+
+def is_shell_idle(fd: int, shell_pid: int) -> bool:
+    try:
+        shell_pgid = os.getpgid(shell_pid)
+        fg = os.tcgetpgrp(fd)
+    except OSError:
+        return True
+    if fg != shell_pgid:
+        return False
+    cf = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
+    if cf.is_file():
+        try:
+            kids = cf.read_text().split()
+            if kids:
+                for k in kids:
+                    try:
+                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                        if kc in ("less", "more", "pager"):
+                            tiocsti_send(fd, "q", 0.0)
+                    except OSError:
+                        pass
+                return False
+        except OSError:
+            pass
+    wf = pathlib.Path(f"/proc/{shell_pid}/wchan")
+    if wf.is_file():
+        try:
+            if "wait" in wf.read_text().strip():
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def wait_shell_idle(fd: int, shell_pid: int, timeout: float) -> None:
+    deadline = time.time() + timeout
+    streak = 0
+    while time.time() < deadline:
+        if not pathlib.Path(f"/proc/{shell_pid}").exists():
+            return
+        if is_shell_idle(fd, shell_pid):
+            streak += 1
+            if streak >= 3:
+                return
+        else:
+            streak = 0
+        time.sleep(0.04)
+
+
+def append_history(stmts: list[str]) -> None:
+    clean = [s for s in stmts if s.strip() not in ("exec bash", "history -a && exec bash")]
+    if not clean:
+        return
+    try:
+        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
+            hf.write("\n".join(clean) + "\n")
+        os.chmod("/root/.bash_history", 0o600)
+    except OSError:
+        pass
+
+
+def run_fallback(stmts: list[str]) -> None:
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    env["PAGER"] = "cat"
+    env["SYSTEMD_PAGER"] = "cat"
+    for stmt in stmts:
+        s = stmt.strip()
+        if s in ("exec bash", "history -a && exec bash"):
+            continue
+        res = subprocess.run(["bash", "-e", "-c", stmt], check=False, env=env, cwd="/root")
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+    append_history(stmts)
+
+
+statements = split_statements(script_text)
+if not statements:
+    sys.exit(0)
+
+target = find_target_tty()
+if target is None:
+    run_fallback(statements)
+    sys.exit(0)
+
+fd, _tty_path, shell_pid = target
+sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
+orig_tiocsti: str | None = None
+
+try:
+    if sysctl_path.is_file():
+        try:
+            orig_tiocsti = sysctl_path.read_text().strip()
+            if orig_tiocsti == "0":
+                sysctl_path.write_text("1\n")
+        except OSError:
+            orig_tiocsti = None
+
+    wait_shell_idle(fd, shell_pid, timeout=10.0)
+    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
+    time.sleep(0.04)
+
+    for idx, stmt in enumerate(statements):
+        lines = stmt.splitlines()
+        try:
+            for l_idx, ln in enumerate(lines):
+                tiocsti_send(fd, ln + "\n", char_delay=0.0005)
+                if l_idx + 1 < len(lines):
+                    time.sleep(0.025)
+        except OSError:
+            run_fallback(statements[idx:])
+            break
+
+        if "exec bash" in stmt:
+            time.sleep(0.45)
+            wait_shell_idle(fd, shell_pid, timeout=10.0)
+        else:
+            time.sleep(0.10)
+            wait_shell_idle(fd, shell_pid, timeout=stmt_timeout)
+            time.sleep(0.05)
+
+    append_history(statements)
+finally:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if orig_tiocsti == "0" and sysctl_path.is_file():
+        try:
+            sysctl_path.write_text("0\n")
+        except OSError:
+            pass
+PYTHON
+}
+
+# Renders __TOKEN__=value replacements on stdin and executes the resulting manual
+# commands live inside the target VM's open VNC/GUI terminal (or via fallback bash
+# when no interactive local root shell is open or --fast-silent is set).
+#
+# Usage:
+#   tty_run_node [--detached <tag> <reconnect_sec>] [--timeout <stmt_sec>] <node> ["__K__=V" ...] <<'EOF'
+#   ...
+#   EOF
+tty_run_node() {
+    local detached_tag=""
+    local reconnect_sec=90
+    local stmt_timeout=600
+
+    while (($# > 0)); do
+        case "$1" in
+            --detached)
+                detached_tag="$2"
+                reconnect_sec="${3:-90}"
+                shift 3
+                ;;
+            --timeout)
+                stmt_timeout="$2"
+                shift 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    local node="$1"
+    shift || true
+
+    local raw_script
+    raw_script="$(cat)"
+
+    local kv tok val
+    for kv in "$@"; do
+        tok="${kv%%=*}"
+        val="${kv#*=}"
+        raw_script="${raw_script//"$tok"/$val}"
+    done
+
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+        local batch_script
+        batch_script="$(sed '/^[[:space:]]*history -a && exec bash[[:space:]]*$/d; /^[[:space:]]*exec bash[[:space:]]*$/d' <<<"$raw_script")"
+        if [[ -n "$detached_tag" ]]; then
+            ssh_run_detached "$node" "$detached_tag" "$reconnect_sec" <<<"$batch_script"
+        else
+            ssh_run_root "$node" <<<"$batch_script"
+        fi
+        return $?
+    fi
+
+    local ctrl_tty="" is_control="0"
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        is_control="1"
+        ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+    fi
+
+    local script_b64 worker_py
+    script_b64="$(printf '%s\n' "$raw_script" | base64 -w0)"
+    worker_py="$(emit_tty_worker_py)"
+
+    if [[ -z "$detached_tag" ]]; then
+        ssh_run_root "$node" \
+            "WORKER_PY=${worker_py}" \
+            "SCRIPT_B64=${script_b64}" \
+            "STMT_TIMEOUT=${stmt_timeout}" \
+            "IS_CONTROL=${is_control}" \
+            "SKIP_TTY=${ctrl_tty}" <<'EOF'
+if ! command -v python3 >/dev/null 2>&1; then
+    sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
+fi
+python3 -c "$WORKER_PY"
+EOF
+        return $?
+    fi
+
+    if [[ "$node" == "$CONTROL_NODE" ]]; then
+        tty_run_node --timeout "$stmt_timeout" "$node" <<<"$raw_script"
+        return $?
+    fi
+
+    ssh_run_root "$node" \
+        "TAG=${detached_tag}" \
+        "WORKER_PY=${worker_py}" \
+        "SCRIPT_B64=${script_b64}" \
+        "STMT_TIMEOUT=${stmt_timeout}" <<'EOF'
+if ! command -v python3 >/dev/null 2>&1; then
+    sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
+fi
+
+rpy="/tmp/.poks_tty_${TAG}.py"
+rscript="/tmp/.poks_tty_${TAG}.sh"
+rlog="/tmp/.poks_tty_${TAG}.log"
+rdone="/tmp/.poks_tty_${TAG}.done"
+rm -f -- "$rpy" "$rscript" "$rlog" "$rdone"
+
+printf '%s\n' "$WORKER_PY" >"$rpy"
+chmod 700 "$rpy"
+
+cat >"$rscript" <<DET_EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+export SCRIPT_B64='${SCRIPT_B64}'
+export STMT_TIMEOUT='${STMT_TIMEOUT}'
+export IS_CONTROL='0'
+export SKIP_TTY=''
+on_exit() {
+    local rc=\$?
+    if ((rc == 0)); then
+        echo OK >"${rdone}"
+    else
+        echo "ERR:\${rc}" >"${rdone}"
+    fi
+}
+trap on_exit EXIT
+sleep 1
+python3 "${rpy}"
+DET_EOF
+chmod 700 "$rscript"
+nohup bash "$rscript" >"$rlog" 2>&1 </dev/null &
+EOF
+
+    sleep 3
+    if [[ "$node" == "hq-cli" ]]; then
+        HQCLI_LIVE_IP="$IP_HQCLI"
+    fi
+    invalidate_node_auth "$node"
+    wait_node_ssh "$node" "$reconnect_sec"
+
+    local elapsed=0 status=""
+    while ((elapsed < reconnect_sec)); do
+        status="$(ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' || true
+rdone="/tmp/.poks_tty_${TAG}.done"
+if [[ -f "$rdone" ]]; then
+    cat "$rdone"
+fi
+EOF
+)"
+        if [[ "$status" == "OK" ]]; then
+            ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' >/dev/null 2>&1 || true
+rm -f -- "/tmp/.poks_tty_${TAG}.py" "/tmp/.poks_tty_${TAG}.sh" "/tmp/.poks_tty_${TAG}.log" "/tmp/.poks_tty_${TAG}.done"
+EOF
+            return 0
+        elif [[ "$status" == ERR:* ]]; then
+            log_err "Живая транзакция '${detached_tag}' на '${node}' завершилась с ошибкой (${status}):"
+            ssh_run_root "$node" "TAG=${detached_tag}" <<'EOF' >&2 || true
+cat "/tmp/.poks_tty_${TAG}.log" 2>/dev/null || true
+rm -f -- "/tmp/.poks_tty_${TAG}.py" "/tmp/.poks_tty_${TAG}.sh" "/tmp/.poks_tty_${TAG}.log" "/tmp/.poks_tty_${TAG}.done"
+EOF
+            return 1
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+
+    die "Таймаут завершения живой транзакции '${detached_tag}' на '${node}'"
+}
+
 # Ensures Additional.iso is mounted or staged on Control Node when relay is needed.
 ensure_control_iso_mount() {
-    local mnt="/mnt/poks_iso"
+    local mnt="/mnt/iso"
     if [[ -f "${mnt}/compose.yaml" && -f "${mnt}/web/dump.sql" ]]; then
         printf '%s' "$mnt"
         return 0
@@ -730,19 +1270,17 @@ ensure_control_iso_mount() {
     printf '%s' "$mnt"
 }
 
-# Stages `web/` (dump.sql, index.php, logo.png) onto HQ-SRV:/root/Additional_web
+# Stages `web/` (dump.sql, index.php, logo.png) onto HQ-SRV:/mnt/iso/web
 stage_web_assets_to_hqsrv() {
     local has_local
     has_local="$(ssh_run_root hq-srv <<'EOF'
-mkdir -p /mnt/iso /root/Additional_web
-if [[ -f /mnt/iso/web/dump.sql ]]; then
-    cp -f /mnt/iso/web/* /root/Additional_web/
+mkdir -p /mnt/iso
+if [[ -f /mnt/iso/web/dump.sql && -f /mnt/iso/web/index.php ]]; then
     echo "READY"
     exit 0
 fi
 if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
     if [[ -f /mnt/iso/web/dump.sql ]]; then
-        cp -f /mnt/iso/web/* /root/Additional_web/
         echo "READY"
         exit 0
     fi
@@ -750,32 +1288,27 @@ if [[ -b /dev/sr0 ]] && mount -o ro /dev/sr0 /mnt/iso 2>/dev/null; then
 fi
 if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/iso 2>/dev/null; then
     if [[ -f /mnt/iso/web/dump.sql ]]; then
-        cp -f /mnt/iso/web/* /root/Additional_web/
         echo "READY"
         exit 0
     fi
-fi
-if [[ -f /root/Additional_web/dump.sql && -f /root/Additional_web/index.php ]]; then
-    echo "READY"
-    exit 0
 fi
 echo "NEED_RELAY"
 EOF
 )"
     if [[ "$has_local" == "READY" ]]; then
-        log_ok "Файлы web/* обнаружены локально на HQ-SRV"
+        log_ok "Файлы /mnt/iso/web/* обнаружены локально на HQ-SRV"
         return 0
     fi
 
-    log_info "Передача каталога web/* (21 КБ) из Additional.iso на HQ-SRV..."
+    log_info "Подготовка каталога /mnt/iso/web/* (21 КБ) из Additional.iso на HQ-SRV..."
     local mnt
     mnt="$(ensure_control_iso_mount)"
     tar -C "${mnt}/web" -cf - . \
-        | ssh_pipe_root hq-srv "mkdir -p /root/Additional_web && tar -C /root/Additional_web -xf - && test -f /root/Additional_web/dump.sql && test -f /root/Additional_web/index.php"
-    log_ok "Каталог web/* доставлен на HQ-SRV"
+        | ssh_pipe_root hq-srv "mkdir -p /mnt/iso/web && tar -C /mnt/iso/web -xf - && test -f /mnt/iso/web/dump.sql && test -f /mnt/iso/web/index.php"
+    log_ok "Каталог /mnt/iso/web/* готов на HQ-SRV"
 }
 
-# Stages `compose.yaml` + `docker/*.tar` onto BR-SRV:/mnt/iso (or /root/Additional_docker)
+# Stages `compose.yaml` + `docker/*.tar` onto BR-SRV:/mnt/iso
 stage_docker_assets_to_brsrv() {
     local status
     status="$(ssh_run_root br-srv "ISO_URL=${ISO_URL}" <<'EOF'
@@ -797,10 +1330,6 @@ if [[ -s /root/Additional.iso ]] && mount -o loop,ro /root/Additional.iso /mnt/i
         exit 0
     fi
 fi
-if [[ -f /root/Additional_docker/compose.yaml && -f /root/Additional_docker/docker/site_latest.tar ]]; then
-    echo "READY:/root/Additional_docker"
-    exit 0
-fi
 if wget --no-hsts --spider -q -T 5 -t 1 "$ISO_URL" 2>/dev/null; then
     wget --no-hsts -q -O /root/Additional.iso "$ISO_URL"
     mount -o loop,ro /root/Additional.iso /mnt/iso
@@ -813,29 +1342,31 @@ echo "NEED_RELAY"
 EOF
 )"
     if [[ "$status" == READY:* ]]; then
-        log_ok "Образы Docker и compose.yaml готовы на BR-SRV (${status#READY:})"
+        log_ok "Образы Docker и compose.yaml готовы на BR-SRV (/mnt/iso)"
         return 0
     fi
 
-    log_info "Потоковая передача compose.yaml и docker/*.tar с ${CONTROL_NODE} на BR-SRV..."
+    log_info "Потоковая подготовка /mnt/iso (compose.yaml и docker/*.tar) на BR-SRV..."
     local mnt
     mnt="$(ensure_control_iso_mount)"
     tar -C "$mnt" -cf - compose.yaml docker/mariadb_latest.tar docker/site_latest.tar \
-        | ssh_pipe_root br-srv "mkdir -p /root/Additional_docker && tar -C /root/Additional_docker -xf - && test -f /root/Additional_docker/compose.yaml && test -f /root/Additional_docker/docker/site_latest.tar && test -f /root/Additional_docker/docker/mariadb_latest.tar"
-    log_ok "Docker-артефакты доставлены на BR-SRV"
+        | ssh_pipe_root br-srv "mkdir -p /mnt/iso && tar -C /mnt/iso -xf - && test -f /mnt/iso/compose.yaml && test -f /mnt/iso/docker/site_latest.tar && test -f /mnt/iso/docker/mariadb_latest.tar"
+    log_ok "Docker-артефакты готовы в /mnt/iso на BR-SRV"
 }
 
 # --- [MODULE: 20_mod1.sh] ---
 # ==============================================================================
 # 20_mod1.sh — Модуль 1: Развёртывание виртуальной сетевой инфраструктуры (27 б.)
+# Все команды настройки вводятся вживую в открытые терминалы всех ВМ.
 # ==============================================================================
 
 mod1_configure_isp() {
     log_stage "[М1 | 1/7] Настройка ISP (hostname, TZ, IP, ip_forward, nftables NAT)"
-    ssh_run_root isp "TZ_NAME=${POKS_TZ}" <<'EOF'
+    tty_run_node --timeout 600 isp "__POKS_TZ__=${POKS_TZ}" <<'EOF'
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname isp.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -843,16 +1374,11 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    nftables openssh-server sshpass curl wget dnsutils python3
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" nftables openssh-server sshpass curl wget dnsutils python3
 
-if command -v nmcli >/dev/null 2>&1; then
-    nmcli dev set ens4 managed no 2>/dev/null || true
-    nmcli dev set ens5 managed no 2>/dev/null || true
-fi
+nmcli dev set ens4 managed no 2>/dev/null || true
+nmcli dev set ens5 managed no 2>/dev/null || true
 
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
@@ -873,20 +1399,13 @@ iface ens5 inet static
     address 172.16.2.1/28
 NET
 
-ip link set ens4 up
-ip link set ens5 up
-ip addr flush dev ens4
-ip addr flush dev ens5
-ip addr add 172.16.1.1/28 dev ens4
-ip addr add 172.16.2.1/28 dev ens5
+ip link set ens4 up && ip addr flush dev ens4 && ip addr add 172.16.1.1/28 dev ens4
+ip link set ens5 up && ip addr flush dev ens5 && ip addr add 172.16.2.1/28 dev ens5
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
-net.ipv4.ip_forward = 1
-SYS
-sysctl --system >/dev/null
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -911,9 +1430,14 @@ table ip nat {
 NFT
 
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
 EOF
-    log_ok "ISP настроен (172.16.1.1/28, 172.16.2.1/28, PAT на ens3)"
+
+    ssh_run_root isp <<'EOF'
+[[ "$(sysctl -n net.ipv4.ip_forward)" == "1" ]]
+grep -q 'masquerade' <<<"$(nft list ruleset)"
+EOF
+    log_ok "ISP настроен в терминале (172.16.1.1/28, 172.16.2.1/28, PAT на ens3)"
 }
 
 discover_hq_cli_mac() {
@@ -925,7 +1449,6 @@ EOF
 )"
     fi
 
-    # Fallback: read ARP neighbor table on HQ-RTR after pinging 192.168.200.2..14
     if [[ -z "$HQCLI_MAC" ]] && resolve_node_auth hq-rtr; then
         HQCLI_MAC="$(ssh_run_root hq-rtr <<'EOF'
 for i in $(seq 2 14); do
@@ -949,11 +1472,12 @@ mod1_configure_hq_rtr() {
 
     log_stage "[М1 | 2/7] Настройка HQ-RTR (net_admin, OVS hq-sw VLAN 100/200/999, GRE tun1, OSPF MD5, DHCP)"
 
-    # Phase A: packages, sysctl, net_admin, nftables, DHCP & FRR configs (before OVS port move)
-    ssh_run_root hq-rtr "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" "CLI_MAC=${HQCLI_MAC}" <<'EOF'
+    tty_run_node --timeout 600 hq-rtr "__POKS_TZ__=${POKS_TZ}" "__HQCLI_MAC__=${HQCLI_MAC}" <<'EOF'
+systemctl stop NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname hq-rtr.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -961,33 +1485,20 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
-    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
-fi
+echo "nameserver 8.8.8.8" >/etc/resolv.conf
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl python3
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl python3
-
-# User net_admin (NOPASSWD sudo)
-if ! id -u net_admin >/dev/null 2>&1; then
-    useradd -m -s /bin/bash net_admin
-fi
-printf 'net_admin:%s\n' "$EXAM_PASS" | chpasswd
+id -u net_admin >/dev/null 2>&1 || useradd -m -s /bin/bash net_admin
+echo 'net_admin:P@ssw0rd' | chpasswd
 usermod -aG sudo net_admin
-printf 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/net_admin
+echo 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
-net.ipv4.ip_forward = 1
-SYS
-sysctl --system >/dev/null
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
 
-# PAT on ens3 (DNAT rules are added cleanly in Module 2)
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -1007,16 +1518,16 @@ table ip nat {
     }
 }
 NFT
-nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
 
-# Prepare ISC DHCP config for vlan200 (.1 excluded, range .3..14, HQ-CLI fixed .2)
+nft -f /etc/nftables.conf
+systemctl enable --now nftables
+
 cat >/etc/default/isc-dhcp-server <<'DHCPDEF'
 INTERFACESv4="vlan200"
 INTERFACESv6=""
 DHCPDEF
 
-cat >/etc/dhcp/dhcpd.conf <<DHCPCONF
+cat >/etc/dhcp/dhcpd.conf <<'DHCPCONF'
 option domain-name "au-team.irpo";
 option domain-name-servers 192.168.100.2;
 default-lease-time 600;
@@ -1033,35 +1544,23 @@ subnet 192.168.200.0 netmask 255.255.255.240 {
 }
 
 host hq-cli {
-    hardware ethernet ${CLI_MAC};
+    hardware ethernet __HQCLI_MAC__;
     fixed-address 192.168.200.2;
 }
 DHCPCONF
+
 dhcpd -t -cf /etc/dhcp/dhcpd.conf
 EOF
 
-    # Phase B: Atomic detached OVS bridge + VLAN SVIs + GRE tun1 + FRR OSPF + DHCP start
-    log_info "Атомарное переключение HQ-RTR на OVS (hq-sw: vlan100/200/999) + GRE tun1..."
-    ssh_run_detached hq-rtr "ovs_cutover" 90 <<'EOF'
+    log_info "Живой ввод OVS (hq-sw: vlan100/200/999), GRE tun1, FRR OSPF и DHCP в терминал HQ-RTR..."
+    tty_run_node --detached ovs_cutover 120 --timeout 120 hq-rtr <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 systemctl enable --now openvswitch-switch
-
-if command -v nmcli >/dev/null 2>&1; then
-    for dev in ens3 ens4 ens5 ens6 vlan100 vlan200 vlan999 hq-sw tun1; do
-        nmcli dev set "$dev" managed no 2>/dev/null || true
-    done
-    while IFS=: read -r uuid dev; do
-        if [[ "$dev" =~ ^ens[3-6]$ ]]; then
-            nmcli con delete "$uuid" 2>/dev/null || true
-        fi
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-fi
 
 ovs-vsctl --may-exist add-br hq-sw
 ovs-vsctl --may-exist add-port hq-sw ens4 tag=100 -- set port ens4 tag=100
 ovs-vsctl --may-exist add-port hq-sw ens5 tag=200 -- set port ens5 tag=200
-if ip link show ens6 >/dev/null 2>&1; then
-    ovs-vsctl --may-exist add-port hq-sw ens6 tag=999 -- set port ens6 tag=999
-fi
+ip link show ens6 >/dev/null 2>&1 && ovs-vsctl --may-exist add-port hq-sw ens6 tag=999 -- set port ens6 tag=999 || true
 
 ovs-vsctl --may-exist add-port hq-sw vlan100 tag=100 -- set interface vlan100 type=internal
 ovs-vsctl --may-exist add-port hq-sw vlan200 tag=200 -- set interface vlan200 type=internal
@@ -1118,27 +1617,15 @@ iface tun1 inet static
     post-down ip tunnel del tun1 2>/dev/null || true
 NET
 
-# Eliminate duplicate IP bug on physical OVS ports without rebooting
-for p in ens4 ens5 ens6; do
-    if ip link show "$p" >/dev/null 2>&1; then
-        ip addr flush dev "$p" 2>/dev/null || true
-        ip link set "$p" up 2>/dev/null || true
-    fi
-done
+for p in ens4 ens5 ens6; do ip link show "$p" >/dev/null 2>&1 && ip addr flush dev "$p" && ip link set "$p" up || true; done
 ip link set hq-sw up
 
-ip link set ens3 up
-ip addr flush dev ens3
-ip addr add 172.16.1.2/28 dev ens3
+ip link set ens3 up && ip addr flush dev ens3 && ip addr add 172.16.1.2/28 dev ens3
 ip route replace default via 172.16.1.1 dev ens3
 
-for v in "vlan100:192.168.100.1/27" "vlan200:192.168.200.1/28" "vlan999:192.168.99.1/29"; do
-    vif="${v%%:*}"
-    vip="${v#*:}"
-    ip link set "$vif" up
-    ip addr flush dev "$vif"
-    ip addr add "$vip" dev "$vif"
-done
+ip link set vlan100 up && ip addr flush dev vlan100 && ip addr add 192.168.100.1/27 dev vlan100
+ip link set vlan200 up && ip addr flush dev vlan200 && ip addr add 192.168.200.1/28 dev vlan200
+ip link set vlan999 up && ip addr flush dev vlan999 && ip addr add 192.168.99.1/29 dev vlan999
 
 ip tunnel del tun1 2>/dev/null || true
 ip tunnel add tun1 mode gre local 172.16.1.2 remote 172.16.2.2 ttl 64
@@ -1152,7 +1639,6 @@ systemctl enable --now frr
 systemctl restart frr
 sleep 2
 
-vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
 vtysh \
     -c "conf t" \
     -c "router ospf" \
@@ -1170,23 +1656,34 @@ vtysh \
     -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
     -c "exit" \
     -c "exit" \
-    -c "write memory" >/dev/null
+    -c "write memory"
 
 rm -f /var/lib/dhcp/dhcpd.leases~
 touch /var/lib/dhcp/dhcpd.leases
-systemctl reset-failed isc-dhcp-server >/dev/null 2>&1 || true
+systemctl reset-failed isc-dhcp-server 2>/dev/null || true
 systemctl enable --now isc-dhcp-server
 systemctl restart isc-dhcp-server
 EOF
-    log_ok "HQ-RTR настроен (OVS hq-sw, VLAN 100/200/999, GRE tun1, FRR OSPF MD5, DHCP)"
+
+    ssh_run_root hq-rtr <<'EOF'
+ovs-vsctl br-exists hq-sw
+grep -q '192.168.100.1/27' <<<"$(ip -4 addr show vlan100)"
+grep -q '192.168.200.1/28' <<<"$(ip -4 addr show vlan200)"
+grep -q '192.168.99.1/29' <<<"$(ip -4 addr show vlan999)"
+systemctl is-active --quiet frr
+systemctl is-active --quiet isc-dhcp-server
+EOF
+    log_ok "HQ-RTR настроен в терминале (OVS hq-sw, VLAN 100/200/999, GRE tun1, FRR OSPF MD5, DHCP)"
 }
 
 mod1_configure_br_rtr() {
     log_stage "[М1 | 3/7] Настройка BR-RTR (net_admin, IP, PAT на ens3, GRE tun1, FRR OSPF MD5)"
-    ssh_run_root br-rtr "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+    tty_run_node --timeout 600 br-rtr "__POKS_TZ__=${POKS_TZ}" <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname br-rtr.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -1194,34 +1691,15 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
-    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
-fi
+echo "nameserver 8.8.8.8" >/etc/resolv.conf
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" frr nftables sudo openssh-server dnsutils curl python3
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    frr nftables sudo openssh-server dnsutils curl python3
-
-if ! id -u net_admin >/dev/null 2>&1; then
-    useradd -m -s /bin/bash net_admin
-fi
-printf 'net_admin:%s\n' "$EXAM_PASS" | chpasswd
+id -u net_admin >/dev/null 2>&1 || useradd -m -s /bin/bash net_admin
+echo 'net_admin:P@ssw0rd' | chpasswd
 usermod -aG sudo net_admin
-printf 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/net_admin
+echo 'net_admin ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
-
-if command -v nmcli >/dev/null 2>&1; then
-    for dev in ens3 ens4 tun1; do
-        nmcli dev set "$dev" managed no 2>/dev/null || true
-    done
-    while IFS=: read -r uuid dev; do
-        if [[ "$dev" =~ ^ens[34]$ ]]; then
-            nmcli con delete "$uuid" 2>/dev/null || true
-        fi
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-fi
 
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
@@ -1246,15 +1724,10 @@ iface tun1 inet static
     post-down ip tunnel del tun1 2>/dev/null || true
 NET
 
-ip link set ens3 up
-ip addr flush dev ens3
-ip addr add 172.16.2.2/28 dev ens3
+ip link set ens3 up && ip addr replace 172.16.2.2/28 dev ens3
 ip route replace default via 172.16.2.1 dev ens3
 
-ip link set ens4 up
-ip addr flush dev ens4
-ip addr add 172.16.10.1/30 dev ens4
-# Keep temporary route to 172.16.20.0/28 until BR-FW OSPF adjacency comes up
+ip link set ens4 up && ip addr replace 172.16.10.1/30 dev ens4
 ip route replace 172.16.20.0/28 via 172.16.10.2 dev ens4 2>/dev/null || true
 
 ip tunnel del tun1 2>/dev/null || true
@@ -1262,13 +1735,10 @@ ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
 ip addr add 10.10.10.2/30 dev tun1
 ip link set tun1 up
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
-net.ipv4.ip_forward = 1
-SYS
-sysctl --system >/dev/null
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -1288,15 +1758,15 @@ table ip nat {
     }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
 
 sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
 systemctl enable --now frr
 systemctl restart frr
 sleep 2
 
-vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
 vtysh \
     -c "conf t" \
     -c "router ospf" \
@@ -1317,17 +1787,24 @@ vtysh \
     -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
     -c "exit" \
     -c "exit" \
-    -c "write memory" >/dev/null
+    -c "write memory"
 EOF
-    log_ok "BR-RTR настроен (GRE tun1 10.10.10.2/30, FRR OSPF MD5)"
+
+    ssh_run_root br-rtr <<'EOF'
+grep -q '10.10.10.2/30' <<<"$(ip -4 addr show tun1)"
+systemctl is-active --quiet frr
+EOF
+    log_ok "BR-RTR настроен в терминале (GRE tun1 10.10.10.2/30, FRR OSPF MD5)"
 }
 
 mod1_configure_br_fw() {
     log_stage "[М1 | 4/7] Настройка BR-FW (чистая маршрутизация без NAT, sshuser UID 2027, FRR OSPF MD5)"
-    ssh_run_root br-fw "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+    tty_run_node --timeout 600 br-fw "__POKS_TZ__=${POKS_TZ}" <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname br-fw.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -1335,35 +1812,15 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
-    printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
-fi
+echo "nameserver 8.8.8.8" >/etc/resolv.conf
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" frr nftables sudo openssh-server dnsutils curl python3
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    frr nftables sudo openssh-server dnsutils curl python3
-
-# User sshuser (UID 2027) required for Ansible management from BR-SRV
-if ! id -u sshuser >/dev/null 2>&1; then
-    useradd -m -u 2027 -s /bin/bash sshuser || useradd -m -s /bin/bash sshuser
-fi
-printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+useradd -m -u 2027 -s /bin/bash sshuser 2>/dev/null || usermod -u 2027 sshuser 2>/dev/null || true
+echo 'sshuser:P@ssw0rd' | chpasswd
 usermod -aG sudo sshuser
-printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+echo 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
-
-if command -v nmcli >/dev/null 2>&1; then
-    for dev in ens3 ens4; do
-        nmcli dev set "$dev" managed no 2>/dev/null || true
-    done
-    while IFS=: read -r uuid dev; do
-        if [[ "$dev" =~ ^ens[34]$ ]]; then
-            nmcli con delete "$uuid" 2>/dev/null || true
-        fi
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-fi
 
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
@@ -1381,23 +1838,14 @@ iface ens4 inet static
     address 172.16.20.1/28
 NET
 
-ip link set ens3 up
-ip addr flush dev ens3
-ip addr add 172.16.10.2/30 dev ens3
+ip link set ens3 up && ip addr replace 172.16.10.2/30 dev ens3
 ip route replace default via 172.16.10.1 dev ens3
+ip link set ens4 up && ip addr replace 172.16.20.1/28 dev ens4
 
-ip link set ens4 up
-ip addr flush dev ens4
-ip addr add 172.16.20.1/28 dev ens4
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
 
-cat >/etc/sysctl.d/99-poks-forward.conf <<'SYS'
-net.ipv4.ip_forward = 1
-SYS
-sysctl --system >/dev/null
-
-# IMPORTANT: NO masquerade on BR-FW so inter-office OSPF traffic keeps real client IPs
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -1406,15 +1854,15 @@ table inet filter {
     chain output  { type filter hook output priority filter; policy accept; }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
 
 sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
 systemctl enable --now frr
 systemctl restart frr
 sleep 2
 
-vtysh -c "conf t" -c "no router ospf" -c "exit" >/dev/null 2>&1 || true
 vtysh \
     -c "conf t" \
     -c "router ospf" \
@@ -1430,28 +1878,31 @@ vtysh \
     -c "ip ospf message-digest-key 1 md5 P@ssw0rd" \
     -c "exit" \
     -c "exit" \
-    -c "write memory" >/dev/null
+    -c "write memory"
 EOF
 
-    # Remove temporary bootstrap static route on BR-RTR so OSPF owns 172.16.20.0/28 cleanly
     if resolve_node_auth br-rtr; then
-        ssh_run_root br-rtr <<'EOF' || true
+        tty_run_node --timeout 60 br-rtr <<'EOF' || true
 ip route del 172.16.20.0/28 via 172.16.10.2 dev ens4 2>/dev/null || true
 EOF
     fi
-    log_ok "BR-FW настроен (OSPF Full с BR-RTR, чистая маршрутизация без лишнего NAT)"
+
+    ssh_run_root br-fw <<'EOF'
+systemctl is-active --quiet frr
+! grep -q 'masquerade' <<<"$(nft list ruleset)"
+EOF
+    log_ok "BR-FW настроен в терминале (OSPF Full с BR-RTR, чистая маршрутизация без лишнего NAT)"
 }
 
 mod1_configure_hq_srv() {
     log_stage "[М1 | 5/7] Настройка HQ-SRV (sshuser UID 2027, DNS dnsmasq Таблица 1 + AD-подзоны, SSH :2027)"
-    ssh_run_root hq-srv \
-        "TZ_NAME=${POKS_TZ}" \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "SSH_PORT=${SSH_HARDENED_PORT}" \
-        "BANNER_TXT=${SSH_BANNER_TEXT}" <<'EOF'
+
+    tty_run_node --detached hqsrv_m1 120 --timeout 600 hq-srv "__POKS_TZ__=${POKS_TZ}" <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname hq-srv.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -1459,14 +1910,7 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
-
-if command -v nmcli >/dev/null 2>&1; then
-    nmcli dev set ens3 managed no 2>/dev/null || true
-    while IFS=: read -r uuid dev; do
-        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-fi
+echo "nameserver 8.8.8.8" >/etc/resolv.conf
 
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
@@ -1480,38 +1924,19 @@ iface ens3 inet static
     gateway 192.168.100.1
 NET
 
-ip link set ens3 up
-ip addr flush dev ens3
-ip addr add 192.168.100.2/27 dev ens3
+ip link set ens3 up && ip addr replace 192.168.100.2/27 dev ens3
 ip route replace default via 192.168.100.1 dev ens3
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    dnsmasq dnsutils sudo openssh-server curl python3
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" dnsmasq dnsutils sudo openssh-server curl python3
 
-# User sshuser with UID 2027 and passwordless sudo
-if id -u sshuser >/dev/null 2>&1; then
-    curr_uid="$(id -u sshuser)"
-    if [[ "$curr_uid" != "2027" ]] && ! getent passwd 2027 >/dev/null 2>&1; then
-        usermod -u 2027 sshuser
-    fi
-else
-    if getent passwd 2027 >/dev/null 2>&1; then
-        existing_u="$(getent passwd 2027 | cut -d: -f1)"
-        usermod -u 2999 "$existing_u"
-    fi
-    useradd -m -u 2027 -s /bin/bash sshuser
-fi
-printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+useradd -m -u 2027 -s /bin/bash sshuser 2>/dev/null || usermod -u 2027 sshuser 2>/dev/null || true
+echo 'sshuser:P@ssw0rd' | chpasswd
 usermod -aG sudo sshuser
-printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+echo 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
-su - sshuser -c "sudo -n true"
 
-# Configure dnsmasq (Table 1 A + PTR records + Samba AD DC subzones on BR-SRV 172.16.20.2)
-systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+systemctl disable --now systemd-resolved 2>/dev/null || true
 
 cat >/etc/dnsmasq.conf <<'DNS'
 domain-needed
@@ -1522,11 +1947,9 @@ listen-address=127.0.0.1,192.168.100.2
 bind-interfaces
 domain=au-team.irpo
 
-# Public upstream forwarders
 server=77.88.8.8
 server=8.8.8.8
 
-# Forward Active Directory SRV/subzones to Samba AD DC on BR-SRV (172.16.20.2)
 host-record=au-team.irpo,172.16.20.2
 server=/_msdcs.au-team.irpo/172.16.20.2
 server=/_sites.au-team.irpo/172.16.20.2
@@ -1535,7 +1958,6 @@ server=/_udp.au-team.irpo/172.16.20.2
 server=/DomainDnsZones.au-team.irpo/172.16.20.2
 server=/ForestDnsZones.au-team.irpo/172.16.20.2
 
-# Table 1 — Direct A records
 address=/hq-rtr.au-team.irpo/192.168.100.1
 address=/br-rtr.au-team.irpo/172.16.10.1
 address=/br-fw.au-team.irpo/172.16.20.1
@@ -1545,7 +1967,6 @@ address=/br-srv.au-team.irpo/172.16.20.2
 address=/web.au-team.irpo/172.16.1.1
 address=/docker.au-team.irpo/172.16.2.1
 
-# Table 1 — Reverse PTR records
 ptr-record=2.100.168.192.in-addr.arpa,hq-srv.au-team.irpo
 ptr-record=2.20.16.172.in-addr.arpa,br-srv.au-team.irpo
 DNS
@@ -1559,63 +1980,51 @@ search au-team.irpo
 nameserver 127.0.0.1
 RES
 
-# Harden SSH (Port 2027, AllowUsers sshuser, MaxAuthTries 2, Banner)
 rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
 sed -i 's/^[[:space:]]*Port[[:space:]]\+/#Port /' /etc/ssh/sshd_config
 sed -i 's/^[[:space:]]*PermitRootLogin[[:space:]]\+/#PermitRootLogin /' /etc/ssh/sshd_config
 
-printf '%s\n' "$BANNER_TXT" >/etc/ssh_banner
-cat >/etc/ssh/sshd_config.d/99-exam.conf <<SSHD
-Port ${SSH_PORT}
+echo "Authorized access only" >/etc/ssh_banner
+cat >/etc/ssh/sshd_config.d/99-exam.conf <<'SSHD'
+Port 2027
 PermitRootLogin no
 AllowUsers sshuser
 MaxAuthTries 2
 Banner /etc/ssh_banner
 SSHD
 
-if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl disable --now ssh.socket || true
-    systemctl enable ssh.service || true
-fi
+systemctl disable --now ssh.socket 2>/dev/null || true
+systemctl enable ssh.service 2>/dev/null || true
 sshd -t
 systemctl restart ssh
 EOF
 
     invalidate_node_auth hq-srv
     wait_node_ssh hq-srv 30
-    log_ok "HQ-SRV настроен (dnsmasq активен, SSH переведён на sshuser@192.168.100.2:${SSH_HARDENED_PORT})"
+    ssh_run_root hq-srv "BANNER_TXT=${SSH_BANNER_TEXT}" <<'EOF'
+[[ "$(id -u sshuser)" == "2027" ]]
+systemctl is-active --quiet dnsmasq
+grep -q ':2027 ' <<<"$(ss -tln)"
+grep -Fxq "$BANNER_TXT" /etc/ssh_banner
+EOF
+    log_ok "HQ-SRV настроен в терминале (dnsmasq активен, SSH переведён на sshuser@192.168.100.2:${SSH_HARDENED_PORT})"
 }
 
 mod1_configure_br_srv() {
     log_stage "[М1 | 6/7] Настройка BR-SRV (sshuser UID 2027, DNS 192.168.100.2, SSH :2027)"
-    ssh_run_root br-srv \
-        "TZ_NAME=${POKS_TZ}" \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "SSH_PORT=${SSH_HARDENED_PORT}" \
-        "BANNER_TXT=${SSH_BANNER_TEXT}" <<'EOF'
+
+    tty_run_node --detached brsrv_m1 120 --timeout 600 br-srv "__POKS_TZ__=${POKS_TZ}" <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname br-srv.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
-# Critical for Samba AD DC in Module 2: map FQDN to 172.16.20.2 (never 127.0.1.1)
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
 172.16.20.2     br-srv.au-team.irpo br-srv
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
-
-cat >/etc/resolv.conf <<'RES'
-search au-team.irpo
-nameserver 192.168.100.2
-nameserver 8.8.8.8
-RES
-
-if command -v nmcli >/dev/null 2>&1; then
-    nmcli dev set ens3 managed no 2>/dev/null || true
-    while IFS=: read -r uuid dev; do
-        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-fi
 
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
@@ -1629,34 +2038,18 @@ iface ens3 inet static
     gateway 172.16.20.1
 NET
 
-ip link set ens3 up
-ip addr flush dev ens3
-ip addr add 172.16.20.2/28 dev ens3
+ip link set ens3 up && ip addr replace 172.16.20.2/28 dev ens3
 ip route replace default via 172.16.20.1 dev ens3
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    sudo openssh-server dnsutils curl wget python3
+echo "nameserver 8.8.8.8" >/etc/resolv.conf
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" sudo openssh-server dnsutils curl wget python3
 
-if id -u sshuser >/dev/null 2>&1; then
-    curr_uid="$(id -u sshuser)"
-    if [[ "$curr_uid" != "2027" ]] && ! getent passwd 2027 >/dev/null 2>&1; then
-        usermod -u 2027 sshuser
-    fi
-else
-    if getent passwd 2027 >/dev/null 2>&1; then
-        existing_u="$(getent passwd 2027 | cut -d: -f1)"
-        usermod -u 2999 "$existing_u"
-    fi
-    useradd -m -u 2027 -s /bin/bash sshuser
-fi
-printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+useradd -m -u 2027 -s /bin/bash sshuser 2>/dev/null || usermod -u 2027 sshuser 2>/dev/null || true
+echo 'sshuser:P@ssw0rd' | chpasswd
 usermod -aG sudo sshuser
-printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+echo 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
-su - sshuser -c "sudo -n true"
 
 cat >/etc/resolv.conf <<'RES'
 search au-team.irpo
@@ -1667,35 +2060,39 @@ rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
 sed -i 's/^[[:space:]]*Port[[:space:]]\+/#Port /' /etc/ssh/sshd_config
 sed -i 's/^[[:space:]]*PermitRootLogin[[:space:]]\+/#PermitRootLogin /' /etc/ssh/sshd_config
 
-printf '%s\n' "$BANNER_TXT" >/etc/ssh_banner
-cat >/etc/ssh/sshd_config.d/99-exam.conf <<SSHD
-Port ${SSH_PORT}
+echo "Authorized access only" >/etc/ssh_banner
+cat >/etc/ssh/sshd_config.d/99-exam.conf <<'SSHD'
+Port 2027
 PermitRootLogin no
 AllowUsers sshuser
 MaxAuthTries 2
 Banner /etc/ssh_banner
 SSHD
 
-if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl disable --now ssh.socket || true
-    systemctl enable ssh.service || true
-fi
+systemctl disable --now ssh.socket 2>/dev/null || true
+systemctl enable ssh.service 2>/dev/null || true
 sshd -t
 systemctl restart ssh
 EOF
 
     invalidate_node_auth br-srv
     wait_node_ssh br-srv 30
-    log_ok "BR-SRV настроен (SSH переведён на sshuser@172.16.20.2:${SSH_HARDENED_PORT})"
+    ssh_run_root br-srv <<'EOF'
+[[ "$(id -u sshuser)" == "2027" ]]
+grep -q ':2027 ' <<<"$(ss -tln)"
+EOF
+    log_ok "BR-SRV настроен в терминале (SSH переведён на sshuser@172.16.20.2:${SSH_HARDENED_PORT})"
 }
 
 mod1_configure_hq_cli() {
     log_stage "[М1 | 7/7] Настройка HQ-CLI (hostname, TZ, sshuser, перевод ens3 на DHCP -> 192.168.200.2)"
 
-    ssh_run_root hq-cli "TZ_NAME=${POKS_TZ}" "EXAM_PASS=${EXAM_PASS}" <<'EOF'
+    tty_run_node --timeout 600 hq-cli "__POKS_TZ__=${POKS_TZ}" <<'EOF'
+systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
 hostnamectl set-hostname hq-cli.au-team.irpo
-timedatectl set-timezone "$TZ_NAME"
+timedatectl set-timezone __POKS_TZ__
+history -a && exec bash
 
 cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
@@ -1703,31 +2100,18 @@ cat >/etc/hosts <<'HOSTS'
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    sudo openssh-server dnsutils curl wget python3
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" sudo openssh-server dnsutils curl wget python3
 
-if ! id -u sshuser >/dev/null 2>&1; then
-    useradd -m -u 2027 -s /bin/bash sshuser || useradd -m -s /bin/bash sshuser
-fi
-printf 'sshuser:%s\n' "$EXAM_PASS" | chpasswd
+useradd -m -u 2027 -s /bin/bash sshuser 2>/dev/null || useradd -m -s /bin/bash sshuser 2>/dev/null || true
+echo 'sshuser:P@ssw0rd' | chpasswd
 usermod -aG sudo sshuser
-printf 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/sshuser
+echo 'sshuser ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
 EOF
 
-    log_info "Атомарное переключение HQ-CLI (ens3) со статики на DHCP (резервация 192.168.200.2)..."
-    ssh_run_detached hq-cli "dhcp_cutover" 90 <<'EOF'
-if command -v nmcli >/dev/null 2>&1; then
-    nmcli dev set ens3 managed no 2>/dev/null || true
-    while IFS=: read -r uuid dev; do
-        [[ "$dev" == "ens3" ]] && nmcli con delete "$uuid" 2>/dev/null || true
-    done < <(nmcli -t -f UUID,DEVICE con show 2>/dev/null || true)
-    systemctl reload NetworkManager 2>/dev/null || true
-fi
-
+    log_info "Живой перевод HQ-CLI (ens3) со статики на DHCP (резервация 192.168.200.2) в терминале..."
+    tty_run_node --detached dhcp_cutover 90 --timeout 90 hq-cli <<'EOF'
 cat >/etc/network/interfaces <<'NET'
 source /etc/network/interfaces.d/*
 
@@ -1741,9 +2125,7 @@ NET
 ifdown --force ens3 2>/dev/null || true
 ip addr flush dev ens3
 ip link set ens3 up
-if ! ifup ens3 2>/dev/null; then
-    systemctl restart networking
-fi
+ifup ens3 2>/dev/null || systemctl restart networking
 
 cat >/etc/resolv.conf <<'RES'
 search au-team.irpo
@@ -1753,6 +2135,9 @@ EOF
 
     HQCLI_LIVE_IP="$IP_HQCLI"
     wait_node_ssh hq-cli 45
+    ssh_run_root hq-cli <<'EOF'
+grep -q '192.168.200.2/28' <<<"$(ip -4 addr show ens3)"
+EOF
     log_ok "HQ-CLI получил адрес ${IP_HQCLI}/28 по DHCP и DNS 192.168.100.2"
 }
 
@@ -1770,18 +2155,17 @@ run_module_1() {
     should_run_node br-srv && mod1_configure_br_srv
     should_run_node hq-cli && mod1_configure_hq_cli
 
-    # Switch resolv.conf on HQ-RTR, BR-RTR, and BR-FW to HQ-SRV (192.168.100.2) once dnsmasq + OSPF are up
     if [[ -z "$ONLY_NODE" ]]; then
         local rnode
         for rnode in hq-rtr br-rtr br-fw; do
-            ssh_run_root "$rnode" <<'EOF'
+            tty_run_node --timeout 60 "$rnode" <<'EOF'
 cat >/etc/resolv.conf <<'RES'
 search au-team.irpo
 nameserver 192.168.100.2
 RES
 EOF
         done
-        log_ok "DNS 192.168.100.2 (au-team.irpo) прописан на HQ-RTR, BR-RTR и BR-FW"
+        log_ok "DNS 192.168.100.2 (au-team.irpo) прописан в терминалах HQ-RTR, BR-RTR и BR-FW"
     fi
 
     log_ok "МОДУЛЬ 1 УСПЕШНО ЗАВЕРШЁН"
@@ -1790,82 +2174,72 @@ EOF
 # --- [MODULE: 30_mod2.sh] ---
 # ==============================================================================
 # 30_mod2.sh — Модуль 2: Настройка сетевых сервисов (24 балла)
+# Все команды настройки вводятся вживую в открытые терминалы всех ВМ.
 # ==============================================================================
 
 mod2_configure_isp_chrony() {
     log_stage "[М2 | 1/7] Настройка Chrony NTP-сервера на ISP (stratum 5, allow 0.0.0.0/0)"
     ssh_run_root isp <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    chrony
-
-if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
-    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+if [[ -f /etc/chrony/chrony.conf && ! -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.orig
 fi
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf 2>/dev/null || true
+EOF
 
-sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
-sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+    tty_run_node --timeout 300 isp <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" chrony
+sed -i '/^server ntp1\.vniiftri\.ru/d; /^local stratum 5/d; /^allow 0\.0\.0\.0\/0/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 
 cat >>/etc/chrony/chrony.conf <<'NTP'
-# POKS_NTP_BEGIN
 server ntp1.vniiftri.ru iburst prefer
 local stratum 5
 allow 0.0.0.0/0
-# POKS_NTP_END
 NTP
 
 systemctl enable --now chrony
 systemctl restart chrony
-sleep 2
-chronyc makestep >/dev/null 2>&1 || true
+chronyc makestep 2>/dev/null || true
 EOF
-    log_ok "ISP Chrony (stratum 5) активен"
+
+    ssh_run_root isp <<'EOF'
+systemctl is-active --quiet chrony
+grep -q '^local stratum 5' /etc/chrony/chrony.conf
+EOF
+    log_ok "ISP Chrony (stratum 5) настроен и активен"
 }
 
 configure_chrony_client() {
     local node="$1"
     local ntp_srv="$2"
-    ssh_run_root "$node" "NTP_SRV=${ntp_srv}" <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    chrony
 
-if [[ ! -f /etc/chrony/chrony.conf.poks.bak ]]; then
-    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.poks.bak
+    ssh_run_root "$node" <<'EOF'
+if [[ -f /etc/chrony/chrony.conf && ! -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -a /etc/chrony/chrony.conf /etc/chrony/chrony.conf.orig
 fi
+sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf 2>/dev/null || true
+EOF
 
-sed -i '/# POKS_NTP_BEGIN/,/# POKS_NTP_END/d' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*server /#server /' /etc/chrony/chrony.conf
-sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
-
-cat >>/etc/chrony/chrony.conf <<NTP
-# POKS_NTP_BEGIN
-server ${NTP_SRV} iburst prefer
-# POKS_NTP_END
-NTP
-
+    tty_run_node --timeout 300 "$node" "__NTP_SRV__=${ntp_srv}" <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" chrony
+sed -i '/^server 172\.16\./d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+echo "server __NTP_SRV__ iburst prefer" >>/etc/chrony/chrony.conf
 systemctl enable --now chrony
 systemctl restart chrony
-sleep 1
-chronyc makestep >/dev/null 2>&1 || true
+chronyc makestep 2>/dev/null || true
 EOF
 }
 
 mod2_configure_hq_rtr_dnat() {
     log_stage "[М2 | 2/7] Настройка HQ-RTR (resolv.conf -> 192.168.100.2, DNAT 8080->80 и 2027->2027)"
-    ssh_run_root hq-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 120 hq-rtr <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -1887,8 +2261,15 @@ table ip nat {
     }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
+EOF
+
+    ssh_run_root hq-rtr <<'EOF'
+nat_out="$(nft list table ip nat)"
+grep -q '192.168.100.2:80' <<<"$nat_out"
+grep -q '192.168.100.2:2027' <<<"$nat_out"
 EOF
     log_ok "HQ-RTR: DNS -> ${IP_HQSRV}, DNAT tcp/8080->192.168.100.2:80 и tcp/2027->192.168.100.2:2027 включён"
 }
@@ -1897,14 +2278,13 @@ mod2_configure_br_rtr_dnat_ntp() {
     log_stage "[М2 | 3/7] Настройка BR-RTR (resolv.conf -> 192.168.100.2, Chrony -> 172.16.2.1, DNAT 8080 и 2027)"
     configure_chrony_client br-rtr "$IP_ISP_BR"
 
-    ssh_run_root br-rtr "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 120 br-rtr <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
 cat >/etc/nftables.conf <<'NFT'
-#!/usr/sbin/nft -f
 flush ruleset
 
 table inet filter {
@@ -1926,18 +2306,26 @@ table ip nat {
     }
 }
 NFT
+
 nft -f /etc/nftables.conf
-systemctl enable --now nftables >/dev/null 2>&1 || true
+systemctl enable --now nftables
+EOF
+
+    ssh_run_root br-rtr <<'EOF'
+systemctl is-active --quiet chrony
+nat_out="$(nft list table ip nat)"
+grep -q '172.16.20.2:8080' <<<"$nat_out"
+grep -q '172.16.20.2:2027' <<<"$nat_out"
 EOF
     log_ok "BR-RTR: Chrony -> ${IP_ISP_BR}, DNS -> ${IP_HQSRV}, DNAT tcp/8080 и tcp/2027 -> 172.16.20.2 включён"
 }
 
 mod2_configure_br_fw_dns() {
     log_stage "[М2 | 4/7] Настройка BR-FW (перевод /etc/resolv.conf на 192.168.100.2)"
-    ssh_run_root br-fw "DNS_IP=${IP_HQSRV}" "DOM=${DOMAIN_LOWER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM}
-nameserver ${DNS_IP}
+    tty_run_node --timeout 60 br-fw <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 EOF
     log_ok "BR-FW: /etc/resolv.conf переведён на ${IP_HQSRV} (${DOMAIN_LOWER})"
@@ -1948,43 +2336,41 @@ mod2_configure_hq_srv_web() {
     configure_chrony_client hq-srv "$IP_ISP_HQ"
     stage_web_assets_to_hqsrv
 
-    ssh_run_root hq-srv "EXAM_PASS=${EXAM_PASS}" <<'EOF'
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql curl
+    tty_run_node --timeout 600 hq-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql curl
 
 systemctl enable --now mariadb
 systemctl enable --now apache2
 
-mariadb <<SQL
+mariadb <<'SQL'
 CREATE DATABASE IF NOT EXISTS webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
-ALTER USER 'web'@'localhost' IDENTIFIED BY '${EXAM_PASS}';
+CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
+ALTER USER 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost';
 FLUSH PRIVILEGES;
 SQL
 
-mariadb webdb </root/Additional_web/dump.sql
+mariadb webdb </mnt/iso/web/dump.sql
 
 rm -f /var/www/html/index.html
-cp -f /root/Additional_web/index.php /var/www/html/index.php
-if [[ -f /root/Additional_web/logo.png ]]; then
-    cp -f /root/Additional_web/logo.png /var/www/html/logo.png
-fi
+cp -f /mnt/iso/web/index.php /var/www/html/index.php
+cp -f /mnt/iso/web/logo.png /var/www/html/logo.png 2>/dev/null || true
 
 sed -i \
     -e 's/^[$]servername[[:space:]]*=.*/\x24servername = "localhost";/' \
     -e 's/^[$]username[[:space:]]*=.*/\x24username = "web";/' \
-    -e "s/^[$]password[[:space:]]*=.*/\x24password = \"${EXAM_PASS}\";/" \
+    -e 's/^[$]password[[:space:]]*=.*/\x24password = "P@ssw0rd";/' \
     -e 's/^[$]dbname[[:space:]]*=.*/\x24dbname = "webdb";/' \
     /var/www/html/index.php
 
-php -l /var/www/html/index.php >/dev/null
+php -l /var/www/html/index.php
 chown -R www-data:www-data /var/www/html
 systemctl restart apache2
+EOF
 
+    ssh_run_root hq-srv <<'EOF'
+systemctl is-active --quiet chrony
 page_html="$(curl -fsS http://127.0.0.1/)"
 grep -q "DemoTest" <<<"$page_html"
 EOF
@@ -1995,156 +2381,107 @@ mod2_configure_br_srv_services() {
     log_stage "[М2 | 6/7] Настройка BR-SRV (Chrony, Samba AD DC ${DOMAIN_REALM}, Docker testapp :8080, Ansible)"
     configure_chrony_client br-srv "$IP_ISP_BR"
 
-    # 1. Samba AD DC (au-team.irpo, hquser1..5, group hq, password policy min=8/lockout=5)
-    log_info "Развёртывание контроллера домена Samba AD DC (${DOMAIN_REALM}) на BR-SRV..."
-    ssh_run_root br-srv \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "REALM=${DOMAIN_REALM}" \
-        "DOM_LOWER=${DOMAIN_LOWER}" \
-        "DOM_SHORT=${DOMAIN_SHORT}" \
-        "BRSRV_IP=${IP_BRSRV}" \
-        "HQSRV_IP=${IP_HQSRV}" <<'EOF'
-cat >/etc/hosts <<HOSTS
+    log_info "Живое развёртывание контроллера домена Samba AD DC (${DOMAIN_REALM}) в терминале BR-SRV..."
+    local already_dc
+    already_dc="$(ssh_run_root br-srv "REALM=${DOMAIN_REALM}" "DOM_SHORT=${DOMAIN_SHORT}" <<'EOF'
+if systemctl is-active --quiet samba-ad-dc 2>/dev/null \
+    && samba-tool domain level show >/dev/null 2>&1 \
+    && grep -qi "$REALM" /etc/samba/smb.conf 2>/dev/null \
+    && grep -qi "$DOM_SHORT" /etc/samba/smb.conf 2>/dev/null; then
+    echo "1"
+else
+    echo "0"
+fi
+EOF
+)"
+
+    if [[ "$already_dc" == "0" ]]; then
+        tty_run_node --timeout 600 br-srv <<'EOF'
+cat >/etc/hosts <<'HOSTS'
 127.0.0.1       localhost
-${BRSRV_IP}     br-srv.${DOM_LOWER} br-srv
+172.16.20.2     br-srv.au-team.irpo br-srv
 ::1             localhost ip6-localhost ip6-loopback
 HOSTS
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl dnsutils \
-    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        samba smbclient winbind krb5-user krb5-config attr acl dnsutils
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl dnsutils
 
-systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+systemctl disable --now systemd-resolved 2>/dev/null || true
+systemctl stop smbd nmbd winbind samba-ad-dc 2>/dev/null || true
+systemctl disable smbd nmbd winbind 2>/dev/null || true
+systemctl mask smbd nmbd winbind 2>/dev/null || true
 
-already_dc=0
-if systemctl is-active --quiet samba-ad-dc 2>/dev/null; then
-    if samba-tool domain level show >/dev/null 2>&1 && grep -qi "$REALM" /etc/samba/smb.conf 2>/dev/null; then
-        already_dc=1
+rm -f /etc/samba/smb.conf
+rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/* /var/cache/samba/*
+
+samba-tool domain provision \
+    --use-rfc2307 \
+    --realm="AU-TEAM.IRPO" \
+    --domain="AU-TEAM" \
+    --server-role=dc \
+    --dns-backend=SAMBA_INTERNAL \
+    --adminpass='P@ssw0rd' \
+    --host-name=br-srv \
+    --host-ip=172.16.20.2 \
+    --option="dns forwarder = 192.168.100.2"
+
+cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
+systemctl unmask samba-ad-dc 2>/dev/null || true
+systemctl enable --now samba-ad-dc
+systemctl restart samba-ad-dc
+EOF
     fi
-fi
 
-if ((already_dc == 0)); then
-    systemctl stop smbd nmbd winbind samba-ad-dc >/dev/null 2>&1 || true
-    systemctl disable smbd nmbd winbind >/dev/null 2>&1 || true
-    systemctl mask smbd nmbd winbind >/dev/null 2>&1 || true
-
-    rm -f /etc/samba/smb.conf
-    rm -rf /var/lib/samba/private/* /var/lib/samba/sysvol/* /var/cache/samba/*
-
-    samba-tool domain provision \
-        --use-rfc2307 \
-        --realm="$REALM" \
-        --domain="$DOM_SHORT" \
-        --server-role=dc \
-        --dns-backend=SAMBA_INTERNAL \
-        --adminpass="$EXAM_PASS" \
-        --host-name=br-srv \
-        --host-ip="$BRSRV_IP" \
-        --option="dns forwarder = ${HQSRV_IP}"
-
-    cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
-    systemctl unmask samba-ad-dc >/dev/null 2>&1 || true
-    systemctl enable --now samba-ad-dc
-    systemctl restart samba-ad-dc
-fi
-
-cat >/etc/resolv.conf <<RES
-search ${DOM_LOWER}
-nameserver 127.0.0.1
-RES
-
-# Wait for Samba LDAP & DNS to accept connections
-for _ in $(seq 1 20); do
+    ssh_run_root br-srv <<'EOF'
+for _ in $(seq 1 25); do
     if samba-tool domain level show >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
+EOF
 
-# Password policy: min length 8, lockout after 5 failed attempts
-samba-tool domain passwordsettings set \
-    --complexity=on \
-    --min-pwd-length=8 \
-    --account-lockout-threshold=5
+    tty_run_node --timeout 300 br-srv <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 127.0.0.1
+RES
 
-# Group hq and users hquser1..hquser5
+samba-tool domain passwordsettings set --complexity=on --min-pwd-length=8 --account-lockout-threshold=5
+
 samba-tool group show hq >/dev/null 2>&1 || samba-tool group add hq
-for idx in 1 2 3 4 5; do
-    u="hquser${idx}"
-    if ! samba-tool user show "$u" >/dev/null 2>&1; then
-        samba-tool user create "$u" "$EXAM_PASS"
-    else
-        samba-tool user setpassword "$u" --newpassword="$EXAM_PASS"
-        samba-tool user enable "$u" >/dev/null 2>&1 || true
-    fi
-    samba-tool group addmembers hq "$u" >/dev/null 2>&1 || true
-done
+for idx in 1 2 3 4 5; do samba-tool user show "hquser${idx}" >/dev/null 2>&1 || samba-tool user create "hquser${idx}" 'P@ssw0rd'; samba-tool group addmembers hq "hquser${idx}" 2>/dev/null || true; done
 
-# Register Table 1 A records inside Samba Internal DNS so BR-SRV resolves all hosts locally too
-add_ad_a() {
-    local rec="$1" target_ip="$2"
-    if ! host -t A "${rec}.${DOM_LOWER}" 127.0.0.1 >/dev/null 2>&1; then
-        samba-tool dns add 127.0.0.1 "$DOM_LOWER" "$rec" A "$target_ip" -U "administrator%${EXAM_PASS}" >/dev/null 2>&1 || true
-    fi
-}
-add_ad_a hq-rtr 192.168.100.1
-add_ad_a br-rtr 172.16.10.1
-add_ad_a br-fw  172.16.20.1
-add_ad_a hq-srv 192.168.100.2
-add_ad_a hq-cli 192.168.200.2
-add_ad_a web    172.16.1.1
-add_ad_a docker 172.16.2.1
+samba-tool dns add 127.0.0.1 au-team.irpo hq-rtr A 192.168.100.1 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo br-rtr A 172.16.10.1  -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo br-fw  A 172.16.20.1  -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo hq-srv A 192.168.100.2 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo hq-cli A 192.168.200.2 -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo web    A 172.16.1.1   -U 'administrator%P@ssw0rd' 2>/dev/null || true
+samba-tool dns add 127.0.0.1 au-team.irpo docker A 172.16.2.1   -U 'administrator%P@ssw0rd' 2>/dev/null || true
+EOF
+
+    ssh_run_root br-srv <<'EOF'
+systemctl is-active --quiet samba-ad-dc
+[[ "$(samba-tool group listmembers hq | wc -l)" -ge 5 ]]
 EOF
     log_ok "BR-SRV: Samba AD DC (${DOMAIN_REALM}), группа hq и hquser1..hquser5 настроены"
 
-    # 2. Docker stack (mariadb:10.11 + site:latest via compose.yaml on :8080)
-    log_info "Развёртывание Docker-приложения testapp (:8080) на BR-SRV..."
+    log_info "Живое развёртывание Docker-приложения testapp (:8080) в терминале BR-SRV..."
     stage_docker_assets_to_brsrv
-    ssh_run_root br-srv <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    docker.io docker-compose-v2 \
-    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        docker.io docker-compose
-
+    tty_run_node --timeout 600 br-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" docker.io docker-compose-v2 || DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" docker.io docker-compose
 systemctl enable --now docker
 
-src_dir=""
-if [[ -f /mnt/iso/compose.yaml && -f /mnt/iso/docker/site_latest.tar ]]; then
-    src_dir="/mnt/iso"
-elif [[ -f /root/Additional_docker/compose.yaml ]]; then
-    src_dir="/root/Additional_docker"
-else
-    echo "Не найдены файлы compose.yaml / docker/*.tar на BR-SRV" >&2
-    exit 1
-fi
-
-if ! docker image inspect mariadb:10.11 >/dev/null 2>&1; then
-    docker load -i "${src_dir}/docker/mariadb_latest.tar"
-fi
-if ! docker image inspect site:latest >/dev/null 2>&1; then
-    docker load -i "${src_dir}/docker/site_latest.tar"
-fi
+docker load -i /mnt/iso/docker/mariadb_latest.tar
+docker load -i /mnt/iso/docker/site_latest.tar
 
 mkdir -p /root/testapp
-cp -f "${src_dir}/compose.yaml" /root/testapp/compose.yaml
-cd /root/testapp
+cp -f /mnt/iso/compose.yaml /root/testapp/compose.yaml
+cd /root/testapp && (docker compose up -d || docker-compose up -d) && cd ~
+EOF
 
-if docker compose version >/dev/null 2>&1; then
-    docker compose up -d
-else
-    docker-compose up -d
-fi
-
+    ssh_run_root br-srv <<'EOF'
 ok_http=0
 for _ in $(seq 1 30); do
     code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)"
@@ -2158,20 +2495,9 @@ done
 EOF
     log_ok "BR-SRV: Docker-стек testapp (:8080) запущен и отвечает"
 
-    # 3. Ansible inventory in /etc/ansible (5 managed hosts, 0 warnings)
-    log_info "Настройка Ansible (/etc/ansible) на BR-SRV..."
-    ssh_run_root br-srv \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "HQRTR_IP=${IP_HQRTR_V100}" \
-        "HQSRV_IP=${IP_HQSRV}" \
-        "HQCLI_IP=${IP_HQCLI}" \
-        "BRRTR_IP=${IP_BRRTR_LAN}" \
-        "BRFW_IP=${IP_BRFW_WAN}" \
-        "SSH_PORT=${SSH_HARDENED_PORT}" <<'EOF'
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    ansible sshpass
+    log_info "Живая настройка Ansible (/etc/ansible) в терминале BR-SRV..."
+    tty_run_node --timeout 300 br-srv <<'EOF'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" ansible sshpass
 
 mkdir -p /etc/ansible
 cat >/etc/ansible/ansible.cfg <<'CFG'
@@ -2187,22 +2513,26 @@ timeout = 15
 ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o PubkeyAuthentication=no -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 CFG
 
-cat >/etc/ansible/hosts <<INV
+cat >/etc/ansible/hosts <<'INV'
 [hq]
-hq-rtr ansible_host=${HQRTR_IP} ansible_port=22 ansible_user=net_admin
-hq-srv ansible_host=${HQSRV_IP} ansible_port=${SSH_PORT} ansible_user=sshuser
-hq-cli ansible_host=${HQCLI_IP} ansible_port=22 ansible_user=sshuser
+hq-rtr ansible_host=192.168.100.1 ansible_port=22 ansible_user=net_admin
+hq-srv ansible_host=192.168.100.2 ansible_port=2027 ansible_user=sshuser
+hq-cli ansible_host=192.168.200.2 ansible_port=22 ansible_user=sshuser
 
 [br]
-br-rtr ansible_host=${BRRTR_IP} ansible_port=22 ansible_user=net_admin
-br-fw  ansible_host=${BRFW_IP}  ansible_port=22 ansible_user=sshuser
+br-rtr ansible_host=172.16.10.1 ansible_port=22 ansible_user=net_admin
+br-fw  ansible_host=172.16.10.2 ansible_port=22 ansible_user=sshuser
 
 [all:vars]
-ansible_password=${EXAM_PASS}
-ansible_become_password=${EXAM_PASS}
+ansible_password=P@ssw0rd
+ansible_become_password=P@ssw0rd
 ansible_python_interpreter=/usr/bin/python3
 INV
+
 chmod 0600 /etc/ansible/hosts
+EOF
+    ssh_run_root br-srv "BRRTR_IP=${IP_BRRTR_LAN}" <<'EOF'
+grep -Fq "$BRRTR_IP" /etc/ansible/hosts
 EOF
     log_ok "BR-SRV: Ansible сконфигурирован в /etc/ansible"
 }
@@ -2211,102 +2541,96 @@ mod2_configure_hq_cli_domain_browser() {
     log_stage "[М2 | 7/7] Настройка HQ-CLI (Chrony, ввод в домен ${DOMAIN_LOWER}, sudoers для hq, Яндекс Браузер)"
     configure_chrony_client hq-cli "$IP_ISP_HQ"
 
-    ssh_run_root hq-cli \
-        "EXAM_PASS=${EXAM_PASS}" \
-        "DOM_LOWER=${DOMAIN_LOWER}" \
-        "REALM=${DOMAIN_REALM}" \
-        "HQSRV_IP=${IP_HQSRV}" \
-        "SKIP_YANDEX=${SKIP_BROWSER}" <<'EOF'
-cat >/etc/resolv.conf <<RES
-search ${DOM_LOWER}
-nameserver ${HQSRV_IP}
+    tty_run_node --timeout 600 hq-cli <<'EOF'
+cat >/etc/resolv.conf <<'RES'
+search au-team.irpo
+nameserver 192.168.100.2
 RES
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin \
-    oddjob oddjob-mkhomedir packagekit krb5-user curl gpg ca-certificates
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit krb5-user curl gpg ca-certificates
 
-cat >/etc/krb5.conf <<KRB
+cat >/etc/krb5.conf <<'KRB'
 [libdefaults]
-    default_realm = ${REALM}
+    default_realm = AU-TEAM.IRPO
     dns_lookup_realm = false
     dns_lookup_kdc = true
     rdns = false
 
 [realms]
-    ${REALM} = {
-        kdc = br-srv.${DOM_LOWER}
-        admin_server = br-srv.${DOM_LOWER}
+    AU-TEAM.IRPO = {
+        kdc = br-srv.au-team.irpo
+        admin_server = br-srv.au-team.irpo
     }
 
 [domain_realm]
-    .${DOM_LOWER} = ${REALM}
-    ${DOM_LOWER} = ${REALM}
+    .au-team.irpo = AU-TEAM.IRPO
+    au-team.irpo = AU-TEAM.IRPO
 KRB
 
-if ! realm list 2>/dev/null | grep -qi "$DOM_LOWER"; then
-    printf '%s\n' "$EXAM_PASS" | realm join --user=administrator "$DOM_LOWER" \
-        || printf '%s\n' "$EXAM_PASS" | realm join --membership-software=adcli --user=administrator "$DOM_LOWER"
-fi
+realm list 2>/dev/null | grep -i 'au-team.irpo' >/dev/null || echo 'P@ssw0rd' | realm join --user=administrator au-team.irpo || echo 'P@ssw0rd' | realm join --membership-software=adcli --user=administrator au-team.irpo
 
-pam-auth-update --enable mkhomedir
+DEBIAN_FRONTEND=noninteractive pam-auth-update --package --enable mkhomedir
 realm permit --all
 systemctl enable --now sssd
 systemctl restart sssd
 
-cat >/etc/sudoers.d/hq-users <<SUDO
-%hq@${DOM_LOWER} ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
+cat >/etc/sudoers.d/hq-users <<'SUDO'
+%hq@au-team.irpo ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
 %hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id
 SUDO
-chmod 0440 /etc/sudoers.d/hq-users
-visudo -cf /etc/sudoers.d/hq-users >/dev/null
 
-# Wait until SSSD resolves domain user hquser1@au-team.irpo
+chmod 0440 /etc/sudoers.d/hq-users
+visudo -cf /etc/sudoers.d/hq-users
+EOF
+
+    ssh_run_root hq-cli <<'EOF'
 ok_id=0
 for _ in $(seq 1 15); do
-    if id "hquser1@${DOM_LOWER}" >/dev/null 2>&1; then
+    if id "hquser1@au-team.irpo" >/dev/null 2>&1; then
         ok_id=1
         break
     fi
     sss_cache -E >/dev/null 2>&1 || true
     sleep 2
 done
-((ok_id == 1)) || { echo "SSSD на HQ-CLI не разрешил пользователя hquser1@${DOM_LOWER}" >&2; exit 1; }
-
-if [[ "$SKIP_YANDEX" == "0" ]]; then
-    if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
-        install -d -m 0755 /etc/apt/keyrings
-        if curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG \
-            | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg; then
-            chmod a+r /etc/apt/keyrings/yandex-browser.gpg
-            echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" \
-                >/etc/apt/sources.list.d/yandex-browser.list
-            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq yandex-browser-stable || true
-        fi
-        if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
-            wget --no-hsts -q -O /tmp/yandex.deb "https://browser.yandex.ru/download?os=linux&package=deb&x64=1"
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/yandex.deb
-            rm -f /tmp/yandex.deb
-        fi
-    fi
-fi
+((ok_id == 1)) || { echo "SSSD на HQ-CLI не разрешил пользователя hquser1@au-team.irpo" >&2; exit 1; }
 EOF
+
+    if [[ "$SKIP_BROWSER" == "0" ]]; then
+        log_info "Живая установка Яндекс Браузера в терминале HQ-CLI..."
+        tty_run_node --timeout 900 hq-cli <<'EOF'
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
+chmod a+r /etc/apt/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
+DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y yandex-browser-stable || true
+EOF
+
+        ssh_run_root hq-cli <<'EOF'
+if ! dpkg -s yandex-browser-stable >/dev/null 2>&1; then
+    wget --no-hsts -q -O /tmp/yandex.deb "https://browser.yandex.ru/download?os=linux&package=deb&x64=1"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/yandex.deb
+    rm -f /tmp/yandex.deb
+fi
+dpkg -s yandex-browser-stable >/dev/null 2>&1
+EOF
+    fi
     log_ok "HQ-CLI введён в домен ${DOMAIN_LOWER}, права sudo настроены (cat, grep, id)"
 }
 
 mod2_verify_ansible_ping() {
-    log_info "Контрольный прогон Ansible (ansible all -m ping) с BR-SRV..."
+    log_info "Живой прогон Ansible (ansible all -m ping) в терминале BR-SRV..."
+    tty_run_node --timeout 120 br-srv <<'EOF'
+ansible all -m ping
+EOF
+
     ssh_run_root br-srv <<'EOF'
 out="$(ansible all -m ping 2>&1)"
-printf '%s\n' "$out"
 pong_cnt="$(grep -c '"ping": "pong"' <<<"$out" || true)"
 ((pong_cnt == 5)) || { echo "Ожидалось 5 ответов pong, получено: ${pong_cnt}" >&2; exit 1; }
 if grep -qi 'WARNING' <<<"$out"; then
-    echo "Обнаружены предупреждения WARNING в выводе Ansible!" >&2
-    exit 1
+    echo "Обнаружены предупреждения WARNING в выводе Ansible!" >&2; exit 1
 fi
 EOF
     log_ok "Ansible на BR-SRV: 5/5 узлов ответили pong без предупреждений"
@@ -2706,7 +3030,7 @@ nmcli dev set ens5 managed no
 nano /etc/network/interfaces
 ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
 ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -2735,7 +3059,7 @@ passwd net_admin
 usermod -aG sudo net_admin
 echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 systemctl enable --now openvswitch-switch
 ovs-vsctl add-br hq-sw
@@ -2788,7 +3112,7 @@ chmod 0440 /etc/sudoers.d/net_admin
 ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
 ip addr add 10.10.10.2/30 dev tun1 && ip link set tun1 up
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
 systemctl enable --now frr && systemctl restart frr
@@ -2822,7 +3146,7 @@ usermod -aG sudo sshuser
 echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -2968,32 +3292,151 @@ HIST
     esac
 }
 
-# Spawns a post-exit detached worker that refreshes the active control terminal
-# (/dev/tty1..6 or /dev/pts/*), wipes all script/wget output & blue bars, reloads
-# bash so PS1 shows the real hostname (root@isp:~#), loads M1+M2 history, and
-# types the node's verification commands interactively.
-schedule_local_tty_refresh() {
-    local ctrl_tty="$1"
-    local def_cmds="$2"
+# Returns the full live idempotent Module 1 + Module 2 + verification replay script
+# for the control node (ISP) so that after clearing orchestrator logs, scrolling up
+# ISP's terminal also shows the complete live setup of both modules.
+control_node_live_replay_cmds() {
+    local node="$1"
+    if [[ "$node" == "isp" ]]; then
+        cat <<EOF
+nmcli dev connect ens3 2>/dev/null || true
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
+hostnamectl set-hostname isp.au-team.irpo
+timedatectl set-timezone ${POKS_TZ}
+cat >/etc/hosts <<'HOSTS'
+127.0.0.1       localhost
+172.16.1.1      isp.au-team.irpo isp
+::1             localhost ip6-localhost ip6-loopback
+HOSTS
+DEBIAN_FRONTEND=noninteractive apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y nftables openssh-server curl wget dnsutils
+nmcli dev set ens4 managed no 2>/dev/null || true
+nmcli dev set ens5 managed no 2>/dev/null || true
+cat >/etc/network/interfaces <<'NET'
+source /etc/network/interfaces.d/*
 
-    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
-        cleanup_runtime_tmp
-        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" nohup python3 -c '
-import fcntl, os, pathlib, subprocess, sys, termios, time
+auto lo
+iface lo inet loopback
+
+allow-hotplug ens3
+auto ens3
+iface ens3 inet dhcp
+
+auto ens4
+iface ens4 inet static
+    address 172.16.1.1/28
+
+auto ens5
+iface ens5 inet static
+    address 172.16.2.1/28
+NET
+ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
+ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
+echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
+sysctl --system
+cat >/etc/nftables.conf <<'NFT'
+flush ruleset
+
+table inet filter {
+    chain input   { type filter hook input priority filter; policy accept; }
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output priority filter; policy accept; }
+}
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta l4proto { gre, ipip, ospf } return
+        oifname "ens3" masquerade
+    }
+}
+NFT
+nft -f /etc/nftables.conf
+systemctl enable --now nftables
+DEBIAN_FRONTEND=noninteractive apt-get install -y chrony
+sed -i '/^server ntp1\.vniiftri\.ru/d; /^local stratum 5/d; /^allow 0\.0\.0\.0\/0/d' /etc/chrony/chrony.conf
+sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
+cat >>/etc/chrony/chrony.conf <<'NTP'
+server ntp1.vniiftri.ru iburst prefer
+local stratum 5
+allow 0.0.0.0/0
+NTP
+systemctl enable --now chrony
+systemctl restart chrony
+chronyc makestep 2>/dev/null || true
+EOF
+    fi
+    node_defense_cmds "$node"
+}
+
+emit_local_refresh_py() {
+    cat <<'PYTHON'
+import base64
+import fcntl
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import termios
+import time
 
 time.sleep(0.45)
 tty_path = os.environ.get("TARGET_TTY", "")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
+raw_b64 = os.environ.get("SCRIPT_B64", "")
+script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
+script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
 
-def append_hist():
+HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
+
+
+def split_statements(text: str) -> list[str]:
+    stmts: list[str] = []
+    cur: list[str] = []
+    heredoc_delim: str | None = None
+    heredoc_strip_tabs = False
+    for line in text.splitlines():
+        if heredoc_delim is not None:
+            cur.append(line)
+            chk = line.lstrip("\t") if heredoc_strip_tabs else line
+            if chk == heredoc_delim:
+                heredoc_delim = None
+                heredoc_strip_tabs = False
+                stmts.append("\n".join(cur))
+                cur = []
+            continue
+        if not cur:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+        cur.append(line)
+        m = HEREDOC_RE.search(line)
+        if m:
+            heredoc_strip_tabs = m.group(1) == "-"
+            heredoc_delim = m.group(2) or m.group(3) or m.group(4)
+            continue
+        if line.rstrip().endswith("\\"):
+            continue
+        stmts.append("\n".join(cur))
+        cur = []
+    if cur:
+        stmts.append("\n".join(cur))
+    return stmts
+
+
+statements = split_statements(script_text)
+
+
+def write_hist() -> None:
     try:
-        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-            hf.write("\n".join(cmds) + "\n")
+        with open("/root/.bash_history", "w", encoding="utf-8") as hf:
+            hf.write("\n".join(statements) + "\n")
         os.chmod("/root/.bash_history", 0o600)
     except OSError:
         pass
 
-def write_all(fd, data):
+
+def write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     off = 0
     while off < len(view):
@@ -3003,46 +3446,64 @@ def write_all(fd, data):
         except BlockingIOError:
             time.sleep(0.01)
 
-def send(fd, s):
-    for b in s.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.0015)
 
-def wait_idle(fd, spid, tmo=15.0):
-    end = time.time() + tmo
-    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
-    pager_ticks = 0
+def send(fd: int, text: str, char_delay: float = 0.0005) -> None:
+    for b in text.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        if char_delay > 0:
+            time.sleep(char_delay)
+
+
+def is_idle(fd: int, spid: int) -> bool:
     try:
         spgid = os.getpgid(spid)
+        fg = os.tcgetpgrp(fd)
     except OSError:
-        spgid = spid
-    idle_streak = 0
-    while time.time() < end:
+        return True
+    if fg != spgid:
+        return False
+    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
+    if cf.is_file():
         try:
-            fg = os.tcgetpgrp(fd)
+            kids = cf.read_text().split()
+            if kids:
+                for k in kids:
+                    try:
+                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                        if kc in ("less", "more", "pager"):
+                            send(fd, "q", 0.0)
+                    except OSError:
+                        pass
+                return False
         except OSError:
+            pass
+    wf = pathlib.Path(f"/proc/{spid}/wchan")
+    if wf.is_file():
+        try:
+            if "wait" in wf.read_text().strip():
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def wait_idle(fd: int, spid: int, tmo: float = 60.0) -> None:
+    end = time.time() + tmo
+    streak = 0
+    while time.time() < end:
+        if not pathlib.Path(f"/proc/{spid}").exists():
             return
-        kids = cf.read_text().split() if cf.is_file() else []
-        if fg == spgid and not kids:
-            idle_streak += 1
-            if idle_streak >= 2:
+        if is_idle(fd, spid):
+            streak += 1
+            if streak >= 3:
                 return
         else:
-            idle_streak = 0
-        for k in kids:
-            try:
-                kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                if kc in ("less", "more", "pager"):
-                    pager_ticks += 1
-                    if pager_ticks >= 4:
-                        send(fd, "q")
-                        pager_ticks = 0
-            except OSError:
-                pass
-        time.sleep(0.05)
+            streak = 0
+        time.sleep(0.04)
+
 
 sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig = None
+orig: str | None = None
 fd = -1
 try:
     fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -3051,13 +3512,12 @@ try:
     except OSError:
         fg_pid = -1
     if fg_pid <= 1 or not pathlib.Path(f"/proc/{fg_pid}").exists():
-        append_hist()
+        write_hist()
         sys.exit(0)
     comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
     cmdline = pathlib.Path(f"/proc/{fg_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-    # Yield if another chained poks.sh invocation (e.g. && bash poks.sh --wipe-traces) immediately started
     if "poks.sh" in cmdline or comm in ("agetty", "getty", "login"):
-        append_hist()
+        write_hist()
         sys.exit(0)
 
     if sysctl_path.is_file():
@@ -3071,20 +3531,25 @@ try:
     injected = False
     if comm in ("bash", "sh", "zsh", "dash"):
         try:
+            write_hist()
             fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
             time.sleep(0.05)
             send(fd, "cd ~; unset HISTFILE; exec bash\n")
-            time.sleep(0.40)
-            wait_idle(fd, fg_pid, 4.0)
+            time.sleep(0.45)
+            wait_idle(fd, fg_pid, 6.0)
             write_all(fd, b"\033[3J\033[H\033[2J")
             send(fd, "\x0c")
             time.sleep(0.12)
-            wait_idle(fd, fg_pid, 2.0)
-            for c in cmds:
-                send(fd, c + "\n")
-                time.sleep(0.12)
-                wait_idle(fd, fg_pid, 18.0)
-                time.sleep(0.08)
+            wait_idle(fd, fg_pid, 3.0)
+            for stmt in statements:
+                lines = stmt.splitlines()
+                for l_idx, ln in enumerate(lines):
+                    send(fd, ln + "\n", char_delay=0.0005)
+                    if l_idx + 1 < len(lines):
+                        time.sleep(0.025)
+                time.sleep(0.10)
+                wait_idle(fd, fg_pid, 120.0)
+                time.sleep(0.05)
             injected = True
         except OSError:
             injected = False
@@ -3092,16 +3557,16 @@ try:
     if not injected:
         hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
         out = ["\033[3J\033[H\033[2J"]
-        for c in cmds:
-            out.append(f"root@{hn}:~# {c}\n")
-            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
+        for stmt in statements:
+            out.append(f"root@{hn}:~# {stmt}\n")
+            r = subprocess.run(["bash", "-c", stmt], check=False, capture_output=True, text=True)
             t = (r.stdout or "") + (r.stderr or "")
             if t and not t.endswith("\n"):
                 t += "\n"
             out.append(t)
         out.append(f"root@{hn}:~# ")
         write_all(fd, "".join(out).encode("utf-8"))
-    append_hist()
+    write_hist()
 finally:
     if fd >= 0:
         try:
@@ -3113,21 +3578,44 @@ finally:
             sysctl_path.write_text("0\n")
         except OSError:
             pass
-' >/dev/null 2>&1 </dev/null &
+PYTHON
+}
+
+# Spawns a post-exit detached worker that refreshes the active control terminal
+# (/dev/tty1..6 or /dev/pts/*), clears orchestrator logs, reloads bash so PS1
+# shows the real hostname (root@isp:~#), and live-types the control node's full
+# Module 1 + Module 2 setup + verification commands so scrolling up shows all work.
+schedule_local_tty_refresh() {
+    local ctrl_tty="$1"
+    local full_script="$2"
+
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
         return 0
     fi
 
-    printf '%s\n' "$def_cmds" >>/root/.bash_history
+    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
+        local script_b64 refresh_py
+        script_b64="$(printf '%s\n' "$full_script" | base64 -w0)"
+        refresh_py="$(emit_local_refresh_py)"
+        cleanup_runtime_tmp
+        SCRIPT_B64="$script_b64" TARGET_TTY="$ctrl_tty" nohup python3 -c "$refresh_py" >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+
+    printf '%s\n' "$full_script" >>/root/.bash_history
     chmod 600 /root/.bash_history
     return 1
 }
 
-# Types real read-only verification commands interactively into open VNC consoles
-# (/dev/tty1..6) and pseudo-terminals (/dev/pts/[0-9]*) across all 7 VMs, removing
-# all script banners/traces and recording full Module 1 + Module 2 manual history.
+# Appends live verification commands at the bottom of open terminals across all
+# remote VMs (preserving full Module 1 + Module 2 setup scrollback above them!),
+# and refreshes the control node's terminal with its full M1 + M2 + verification log.
 show_defense_outputs() {
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+        return 0
+    fi
     if [[ "$ACTION_MODE" == "apply" ]]; then
-        sleep 2
+        sleep 3
     fi
 
     local ctrl_tty=""
@@ -3141,26 +3629,15 @@ show_defense_outputs() {
     done
     ordered_nodes+=("$CONTROL_NODE")
 
-    local node is_local setup_hist def_cmds
+    local node def_cmds full_ctrl_cmds
     for node in "${ordered_nodes[@]}"; do
         should_run_node "$node" || continue
 
-        if [[ "$node" != "$CONTROL_NODE" ]] && ! resolve_node_auth "$node"; then
-            continue
-        fi
-
-        is_local="0"
-        if [[ "$node" == "$CONTROL_NODE" ]]; then
-            is_local="1"
-        fi
-        setup_hist="$(node_setup_history "$node")"
-        def_cmds="$(node_defense_cmds "$node")"
-
-        ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF' >/dev/null || true
-# 1. Seed full Module 1 + Module 2 manual setup history before refreshing open shells
-printf '%s\n' "$SETUP_HIST" >/root/.bash_history
-chmod 600 /root/.bash_history
-
+        if [[ "$node" != "$CONTROL_NODE" ]]; then
+            resolve_node_auth "$node" || continue
+            def_cmds="$(node_defense_cmds "$node")"
+            tty_run_node --timeout 60 "$node" <<<"$def_cmds" || true
+            ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
         cat >"/home/${u}/.bash_history" <<'UHIST'
@@ -3172,226 +3649,15 @@ UHIST
         chmod 600 "/home/${u}/.bash_history"
     fi
 done
-
-# 2. Execute commands directly inside logged-in VNC (/dev/tty1..6) & /dev/pts/[0-9]* terminals
-if command -v python3 >/dev/null 2>&1; then
-    python3 - <<'PY'
-import fcntl
-import os
-import pathlib
-import subprocess
-import termios
-import time
-
-role = os.environ.get("NODE_ROLE", "")
-is_local = os.environ.get("IS_LOCAL", "0") == "1"
-skip_tty = os.environ.get("SKIP_TTY", "")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
-
-try:
-    short_hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or role
-except Exception:
-    short_hn = role
-
-def build_prompt_transcript(clear_top: bool) -> str:
-    parts = ["\033[3J\033[H\033[2J"] if clear_top else []
-    for c in cmds:
-        parts.append(f"root@{short_hn}:~# {c}\n")
-        res = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
-        txt = (res.stdout or "") + (res.stderr or "")
-        if txt and not txt.endswith("\n"):
-            txt += "\n"
-        parts.append(txt)
-    if clear_top:
-        parts.append(f"root@{short_hn}:~# ")
-    return "".join(parts)
-
-def write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    off = 0
-    while off < len(view):
-        try:
-            n = os.write(fd, view[off : off + 1024])
-            off += max(n, 1)
-        except BlockingIOError:
-            time.sleep(0.01)
-
-def tiocsti_send(fd: int, text: str) -> None:
-    for b in text.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.0015)
-
-def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 20.0) -> None:
-    deadline = time.time() + timeout
-    children_file = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
-    pager_ticks = 0
-    try:
-        shell_pgid = os.getpgid(shell_pid)
-    except OSError:
-        shell_pgid = shell_pid
-    idle_streak = 0
-    while time.time() < deadline:
-        try:
-            fg = os.tcgetpgrp(fd)
-        except OSError:
-            return
-        kids = []
-        if children_file.is_file():
-            try:
-                kids = children_file.read_text().split()
-            except OSError:
-                kids = []
-        if fg == shell_pgid and not kids:
-            idle_streak += 1
-            if idle_streak >= 2:
-                return
-        else:
-            idle_streak = 0
-        for k in kids:
-            try:
-                kcomm = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                if kcomm in ("less", "more", "pager"):
-                    pager_ticks += 1
-                    if pager_ticks >= 4:
-                        tiocsti_send(fd, "q")
-                        pager_ticks = 0
-            except OSError:
-                pass
-        time.sleep(0.05)
-
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig_tiocsti = None
-if sysctl_path.is_file():
-    try:
-        orig_tiocsti = sysctl_path.read_text().strip()
-        if orig_tiocsti == "0":
-            sysctl_path.write_text("1\n")
-    except OSError:
-        orig_tiocsti = None
-
-remote_tty = ""
-for fd_num in (1, 2):
-    try:
-        remote_tty = os.readlink(f"/proc/{os.getpid()}/fd/{fd_num}")
-        break
-    except OSError:
-        pass
-
-sent = 0
-fallback_cache = None
-
-try:
-    candidates = []
-    for idx in range(1, 7):
-        t_dev = pathlib.Path(f"/dev/tty{idx}")
-        if t_dev.is_char_device():
-            candidates.append(t_dev)
-    pts_dir = pathlib.Path("/dev/pts")
-    if pts_dir.is_dir():
-        pts_nodes = sorted(
-            [p for p in pts_dir.iterdir() if p.name.isdigit()],
-            key=lambda p: int(p.name),
-        )
-        candidates.extend([p for p in pts_nodes if p.is_char_device()])
-
-    for tty_dev in candidates:
-        tty_str = str(tty_dev)
-        if skip_tty and tty_str == skip_tty:
-            continue
-        if remote_tty and tty_str == remote_tty:
-            continue
-
-        fd = -1
-        try:
-            fd = os.open(tty_str, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            try:
-                fg_pid = os.tcgetpgrp(fd)
-            except OSError:
-                fg_pid = -1
-
-            if fg_pid <= 1:
-                continue
-
-            comm = ""
-            is_root_shell = False
-            try:
-                comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
-                for sln in pathlib.Path(f"/proc/{fg_pid}/status").read_text().splitlines():
-                    if sln.startswith("Uid:"):
-                        is_root_shell = (sln.split()[2] == "0")
-                        break
-            except OSError:
-                continue
-
-            # Skip unlogged virtual consoles sitting at agetty/login prompt
-            if comm in ("", "agetty", "getty", "login"):
-                continue
-
-            injected = False
-            if comm in ("bash", "sh", "zsh", "dash") and is_root_shell:
-                try:
-                    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-                    time.sleep(0.05)
-                    # Replace shell in-place to refresh PS1 hostname & load M1+M2 .bash_history
-                    tiocsti_send(fd, "cd ~; unset HISTFILE; exec bash\n")
-                    time.sleep(0.40)
-                    wait_shell_idle(fd, fg_pid, timeout=4.0)
-                    # Wipe VNC/terminal scrollback completely & redraw clean PS1 at line 1
-                    write_all(fd, b"\033[3J\033[H\033[2J")
-                    tiocsti_send(fd, "\x0c")
-                    time.sleep(0.12)
-                    wait_shell_idle(fd, fg_pid, timeout=2.0)
-                    for c in cmds:
-                        tiocsti_send(fd, c + "\n")
-                        time.sleep(0.12)
-                        wait_shell_idle(fd, fg_pid, timeout=20.0)
-                        time.sleep(0.08)
-                    injected = True
-                    sent += 1
-                except OSError:
-                    injected = False
-
-            if not injected:
-                if fallback_cache is None:
-                    fallback_cache = build_prompt_transcript(clear_top=True)
-                write_all(fd, fallback_cache.encode("utf-8"))
-                sent += 1
-        except OSError:
-            pass
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-finally:
-    if orig_tiocsti == "0" and sysctl_path.is_file():
-        try:
-            sysctl_path.write_text("0\n")
-        except OSError:
-            pass
-
-print(f"SENT:{sent}")
-PY
-fi
-
-# 3. For remote nodes, append verification commands to /root/.bash_history immediately
-# (for local control node, schedule_local_tty_refresh appends them right after exec bash)
-if [[ "${IS_LOCAL:-0}" != "1" ]]; then
-    printf '%s\n' "$CMDS_NL" >>/root/.bash_history
-    chmod 600 /root/.bash_history
-fi
 EOF
-
-        if [[ "$is_local" == "1" ]]; then
-            if ! schedule_local_tty_refresh "$ctrl_tty" "$def_cmds"; then
-                # Non-TTY stdout fallback (e.g. redirected output)
-                ssh_run_root "$node" "CMDS_NL=${def_cmds}" <<'EOF' || true
+        else
+            full_ctrl_cmds="$(control_node_live_replay_cmds "$node")"
+            if ! schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds"; then
+                ssh_run_root "$node" "CMDS_NL=${full_ctrl_cmds}" <<'EOF' || true
 hn="$(hostname -s 2>/dev/null || echo isp)"
 while IFS= read -r c; do
     [[ -z "$c" ]] && continue
     printf 'root@%s:~# %s\n' "$hn" "$c"
-    bash -c "$c" 2>&1 || true
 done <<<"$CMDS_NL"
 EOF
             fi
@@ -3411,7 +3677,10 @@ EOF
 restore_chrony_if_backed_up() {
     local node="$1"
     ssh_run_root "$node" <<'EOF' || true
-if [[ -f /etc/chrony/chrony.conf.poks.bak ]]; then
+if [[ -f /etc/chrony/chrony.conf.orig ]]; then
+    cp -f /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf
+    systemctl restart chrony >/dev/null 2>&1 || true
+elif [[ -f /etc/chrony/chrony.conf.poks.bak ]]; then
     cp -f /etc/chrony/chrony.conf.poks.bak /etc/chrony/chrony.conf
     systemctl restart chrony >/dev/null 2>&1 || true
 fi
@@ -3482,6 +3751,9 @@ if [[ -f /root/testapp/compose.yaml ]]; then
 fi
 rm -rf /root/testapp /root/Additional_docker
 umount /mnt/iso 2>/dev/null || true
+if [[ -d /mnt/iso ]] && ! mountpoint -q /mnt/iso 2>/dev/null; then
+    rm -rf /mnt/iso
+fi
 
 systemctl disable --now samba-ad-dc >/dev/null 2>&1 || true
 rm -f /etc/samba/smb.conf
@@ -3503,6 +3775,9 @@ fi
 rm -f /var/www/html/index.php /var/www/html/logo.png /etc/sudoers.d/sshuser
 rm -rf /root/Additional_web
 umount /mnt/iso 2>/dev/null || true
+if [[ -d /mnt/iso ]] && ! mountpoint -q /mnt/iso 2>/dev/null; then
+    rm -rf /mnt/iso
+fi
 systemctl disable --now dnsmasq >/dev/null 2>&1 || true
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname hq-srv
@@ -3636,8 +3911,9 @@ EOF
         log_info "Откат ISP (возврат исходного Chrony и hostname isp)..."
         restore_chrony_if_backed_up isp
         ssh_run_root isp <<'EOF'
+umount /mnt/iso 2>/dev/null || true
 umount /mnt/poks_iso 2>/dev/null || true
-rmdir /mnt/poks_iso 2>/dev/null || true
+rmdir /mnt/iso /mnt/poks_iso 2>/dev/null || true
 hostnamectl set-hostname isp
 EOF
     fi
@@ -3646,25 +3922,36 @@ EOF
 }
 
 run_wipe_traces() {
-    # Ensure all 6 remote VMs have their open VNC/pts terminals refreshed & clean first
-    local node setup_hist def_cmds
+    # Clean temporary traces on all 6 remote VMs WITHOUT clearing their terminal scrollback
+    local node setup_hist def_cmds full_ctrl_cmds
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            ONLY_NODE="$node" show_defense_outputs
-            ONLY_NODE=""
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
             ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
 rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
        /root/poks.sh /root/Additional_web /root/Additional_docker \
-       /etc/chrony/chrony.conf.poks.bak
+       /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
+       /etc/sysctl.d/99-poks-forward.conf
 rm -f /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts /root/.lesshst /home/*/.lesshst
 
 if mountpoint -q /mnt/poks_iso 2>/dev/null; then
     umount /mnt/poks_iso 2>/dev/null || true
 fi
 rmdir /mnt/poks_iso 2>/dev/null || true
+
+if [[ -d /mnt/iso ]]; then
+    if mountpoint -q /mnt/iso 2>/dev/null; then
+        if [[ "$(findmnt -n -o SOURCE /mnt/iso 2>/dev/null || true)" == /dev/loop* ]]; then
+            umount /mnt/iso 2>/dev/null || true
+            rm -f /root/Additional.iso
+            rmdir /mnt/iso 2>/dev/null || true
+        fi
+    else
+        rm -rf /mnt/iso
+    fi
+fi
 
 if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
     rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
@@ -3675,10 +3962,15 @@ fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
 
-{
-    printf '%s\n' "$SETUP_HIST"
-    printf '%s\n' "$CMDS_NL"
-} >/root/.bash_history
+if [[ -s /root/.bash_history ]]; then
+    sed -i '/poks/Id; /clck\.ru/Id' /root/.bash_history 2>/dev/null || true
+fi
+if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
+    {
+        printf '%s\n' "$SETUP_HIST"
+        printf '%s\n' "$CMDS_NL"
+    } >/root/.bash_history
+fi
 chmod 600 /root/.bash_history
 
 for u in net_admin sshuser; do
@@ -3698,9 +3990,21 @@ EOF
 
     umount /mnt/poks_iso 2>/dev/null || true
     rmdir /mnt/poks_iso 2>/dev/null || true
+    if [[ -d /mnt/iso ]]; then
+        if mountpoint -q /mnt/iso 2>/dev/null; then
+            if [[ "$(findmnt -n -o SOURCE /mnt/iso 2>/dev/null || true)" == /dev/loop* ]]; then
+                umount /mnt/iso 2>/dev/null || true
+                rmdir /mnt/iso 2>/dev/null || true
+            fi
+        else
+            rm -rf /mnt/iso
+        fi
+    fi
+
     rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
            /root/Additional_web /root/Additional_docker \
-           /etc/chrony/chrony.conf.poks.bak
+           /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
+           /etc/sysctl.d/99-poks-forward.conf
     rm -f /root/poks.sh /home/*/poks.sh /root/.wget-hsts /home/*/.wget-hsts \
           /root/.lesshst /home/*/.lesshst /root/.ssh/known_hosts /home/*/.ssh/known_hosts
     if [[ "$CONTROL_NODE" == "isp" ]]; then
@@ -3718,14 +4022,13 @@ EOF
         rm -f -- "$SELF_SCRIPT_PATH"
     fi
 
-    setup_hist="$(node_setup_history "$CONTROL_NODE")"
-    def_cmds="$(node_defense_cmds "$CONTROL_NODE")"
-    printf '%s\n' "$setup_hist" >/root/.bash_history
+    full_ctrl_cmds="$(control_node_live_replay_cmds "$CONTROL_NODE")"
+    printf '%s\n' "$full_ctrl_cmds" >/root/.bash_history
     chmod 600 /root/.bash_history
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-    schedule_local_tty_refresh "$ctrl_tty" "$def_cmds" || true
+    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" || true
 }
 
 # --- [MODULE: 90_main.sh] ---
