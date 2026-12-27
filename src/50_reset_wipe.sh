@@ -48,7 +48,7 @@ EOF
 realm leave >/dev/null 2>&1 || true
 systemctl disable --now sssd >/dev/null 2>&1 || true
 rm -rf /var/lib/sss/db/*
-rm -f /etc/sudoers.d/hq-users /etc/sudoers.d/sshuser
+rm -f /etc/sudoers.d/hq-users /etc/sudoers.d/sshuser /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
 hostnamectl set-hostname hq-cli
 
 cat >/etc/network/interfaces <<'NET'

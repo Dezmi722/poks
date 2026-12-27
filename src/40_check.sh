@@ -752,9 +752,9 @@ realm permit --all
 systemctl enable --now sssd && systemctl restart sssd
 nano /etc/sudoers.d/hq-users
 chmod 0440 /etc/sudoers.d/hq-users && visudo -cf /etc/sudoers.d/hq-users
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
+install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
 apt update && apt install -y yandex-browser-stable
 HIST
             ;;

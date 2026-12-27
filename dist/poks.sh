@@ -2269,6 +2269,10 @@ EOF
 mod1_configure_hq_cli() {
     log_stage "[М1 | 7/7] Настройка HQ-CLI (hostname, TZ, sshuser, перевод ens3 на DHCP -> 192.168.200.2)"
 
+    ssh_run_root hq-cli <<'EOF'
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+EOF
+
     tty_run_node --timeout 600 hq-cli "__POKS_TZ__=${POKS_TZ}" <<'EOF'
 systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
@@ -2526,7 +2530,8 @@ systemctl enable --now mariadb
 systemctl enable --now apache2
 
 mariadb <<'SQL'
-CREATE DATABASE IF NOT EXISTS webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+DROP DATABASE IF EXISTS webdb;
+CREATE DATABASE webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 ALTER USER 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost';
@@ -2721,6 +2726,9 @@ EOF
 
 mod2_configure_hq_cli_domain_browser() {
     log_stage "[М2 | 7/7] Настройка HQ-CLI (Chrony, ввод в домен ${DOMAIN_LOWER}, sudoers для hq, Яндекс Браузер)"
+    ssh_run_root hq-cli <<'EOF'
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+EOF
     configure_chrony_client hq-cli "$IP_ISP_HQ"
 
     tty_run_node --timeout 600 hq-cli <<'EOF'
@@ -2782,10 +2790,11 @@ EOF
     if [[ "$SKIP_BROWSER" == "0" ]]; then
         log_info "Живая установка Яндекс Браузера в терминале HQ-CLI..."
         tty_run_node --timeout 900 hq-cli <<'EOF'
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
-chmod a+r /etc/apt/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
+chmod a+r /usr/share/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
 DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y yandex-browser-stable || true
 EOF
 
@@ -3590,9 +3599,9 @@ realm permit --all
 systemctl enable --now sssd && systemctl restart sssd
 nano /etc/sudoers.d/hq-users
 chmod 0440 /etc/sudoers.d/hq-users && visudo -cf /etc/sudoers.d/hq-users
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
+install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
 apt update && apt install -y yandex-browser-stable
 HIST
             ;;
@@ -4204,7 +4213,7 @@ EOF
 realm leave >/dev/null 2>&1 || true
 systemctl disable --now sssd >/dev/null 2>&1 || true
 rm -rf /var/lib/sss/db/*
-rm -f /etc/sudoers.d/hq-users /etc/sudoers.d/sshuser
+rm -f /etc/sudoers.d/hq-users /etc/sudoers.d/sshuser /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
 hostnamectl set-hostname hq-cli
 
 cat >/etc/network/interfaces <<'NET'

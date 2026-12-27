@@ -171,7 +171,8 @@ systemctl enable --now mariadb
 systemctl enable --now apache2
 
 mariadb <<'SQL'
-CREATE DATABASE IF NOT EXISTS webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+DROP DATABASE IF EXISTS webdb;
+CREATE DATABASE webdb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 ALTER USER 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd';
 GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost';
@@ -366,6 +367,9 @@ EOF
 
 mod2_configure_hq_cli_domain_browser() {
     log_stage "[М2 | 7/7] Настройка HQ-CLI (Chrony, ввод в домен ${DOMAIN_LOWER}, sudoers для hq, Яндекс Браузер)"
+    ssh_run_root hq-cli <<'EOF'
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+EOF
     configure_chrony_client hq-cli "$IP_ISP_HQ"
 
     tty_run_node --timeout 600 hq-cli <<'EOF'
@@ -427,10 +431,11 @@ EOF
     if [[ "$SKIP_BROWSER" == "0" ]]; then
         log_info "Живая установка Яндекс Браузера в терминале HQ-CLI..."
         tty_run_node --timeout 900 hq-cli <<'EOF'
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
-chmod a+r /etc/apt/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
+chmod a+r /usr/share/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" >/etc/apt/sources.list.d/yandex-browser.list
 DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y yandex-browser-stable || true
 EOF
 

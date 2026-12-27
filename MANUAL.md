@@ -1334,11 +1334,11 @@ chmod 0440 /etc/sudoers.d/hq-users
 visudo -cf /etc/sudoers.d/hq-users
 
 # 4. Установка Яндекс Браузера
-install -d -m 0755 /etc/apt/keyrings
+install -d -m 0755 /usr/share/keyrings
 curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG \
-    | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
-chmod a+r /etc/apt/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" \
+    | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
+chmod a+r /usr/share/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" \
     >/etc/apt/sources.list.d/yandex-browser.list
 apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y yandex-browser-stable
 ```

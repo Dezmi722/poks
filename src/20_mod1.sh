@@ -731,6 +731,10 @@ EOF
 mod1_configure_hq_cli() {
     log_stage "[М1 | 7/7] Настройка HQ-CLI (hostname, TZ, sshuser, перевод ens3 на DHCP -> 192.168.200.2)"
 
+    ssh_run_root hq-cli <<'EOF'
+rm -f /etc/apt/sources.list.d/*yandex* /etc/apt/keyrings/yandex-browser.gpg
+EOF
+
     tty_run_node --timeout 600 hq-cli "__POKS_TZ__=${POKS_TZ}" <<'EOF'
 systemctl disable --now NetworkManager 2>/dev/null || true
 sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
