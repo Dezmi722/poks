@@ -233,125 +233,250 @@ EOF
     fi
 }
 
-# Returns the full set of read-only verification commands for <node> covering Modules 1 & 2.
+# Returns the exhaustive post-ping proof & verification command suite for <node>
+# covering every single configured parameter and criterion of Module 1 + Module 2.
 node_defense_cmds() {
     local node="$1"
     case "$node" in
         isp)
             cat <<'CMDS'
+ping -c 3 -W 2 172.16.1.2
+ping -c 3 -W 2 172.16.2.2
 hostnamectl
 timedatectl
-ip -br a
+cat /etc/hosts
+ip -br -4 a
+ip -4 a
+ip r
+cat /etc/network/interfaces
 sysctl net.ipv4.ip_forward
+cat /etc/sysctl.d/99-forward.conf
+cat /etc/nftables.conf
 nft list ruleset
 grep -vE '^(#|$)' /etc/chrony/chrony.conf
 chronyc tracking
-chronyc sources
-curl -sI http://172.16.1.2:8080 | head -n 5
-curl -sI http://172.16.2.2:8080 | head -n 5
+chronyc sources -v
+ss -ulpn | grep :123
+curl -sI http://172.16.1.2:8080 | head -n 8
+curl -fsS http://172.16.1.2:8080 | grep -o 'DemoTest'
+curl -sI http://172.16.2.2:8080 | head -n 8
+timeout 3 bash -c 'exec 3<>/dev/tcp/172.16.1.2/2027 && head -n 1 <&3'
+timeout 3 bash -c 'exec 3<>/dev/tcp/172.16.2.2/2027 && head -n 1 <&3'
+systemctl is-active nftables chrony ssh
 CMDS
             ;;
         hq-rtr)
             cat <<'CMDS'
+ping -c 3 -W 2 172.16.1.1
+ping -c 3 -W 2 10.10.10.2
+ping -c 3 -W 2 192.168.100.2
+ping -c 3 -W 2 192.168.200.2
+ping -c 3 -W 2 172.16.20.2
 hostnamectl
 timedatectl
-ip -br a
-ip -d link show tun1
-sysctl net.ipv4.ip_forward
-id net_admin && sudo -l -U net_admin
-ovs-vsctl show
-vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip route ospf"
-grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
-cat /etc/dhcp/dhcpd.conf
-systemctl is-active isc-dhcp-server
-nft list ruleset
+cat /etc/hosts
 cat /etc/resolv.conf
+id net_admin && groups net_admin
+cat /etc/sudoers.d/net_admin
+sudo -l -U net_admin
+ovs-vsctl show
+ip -br -4 a
+ip -4 a
+ip -d link show tun1
+cat /etc/network/interfaces
+sysctl net.ipv4.ip_forward
+cat /etc/sysctl.d/99-forward.conf
+grep '^ospfd=' /etc/frr/daemons
+vtysh -c "show running-config"
+vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip ospf interface tun1"
+vtysh -c "show ip route ospf"
+ip r
+cat /etc/default/isc-dhcp-server
+cat /etc/dhcp/dhcpd.conf
+tail -n 20 /var/lib/dhcp/dhcpd.leases
+cat /etc/nftables.conf
+nft list ruleset
+dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
+systemctl is-active openvswitch-switch frr isc-dhcp-server nftables ssh
 CMDS
             ;;
         br-rtr)
             cat <<'CMDS'
+ping -c 3 -W 2 172.16.2.1
+ping -c 3 -W 2 10.10.10.1
+ping -c 3 -W 2 172.16.10.2
+ping -c 3 -W 2 172.16.20.2
+ping -c 3 -W 2 192.168.100.2
 hostnamectl
 timedatectl
-ip -br a
-ip -d link show tun1
-sysctl net.ipv4.ip_forward
-id net_admin && sudo -l -U net_admin
-vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip route ospf"
-grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
-nft list ruleset
-chronyc sources
+cat /etc/hosts
 cat /etc/resolv.conf
+id net_admin && groups net_admin
+cat /etc/sudoers.d/net_admin
+sudo -l -U net_admin
+ip -br -4 a
+ip -4 a
+ip -d link show tun1
+cat /etc/network/interfaces
+sysctl net.ipv4.ip_forward
+cat /etc/sysctl.d/99-forward.conf
+grep '^ospfd=' /etc/frr/daemons
+vtysh -c "show running-config"
+vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip ospf interface tun1"
+vtysh -c "show ip ospf interface ens4"
+vtysh -c "show ip route ospf"
+ip r
+cat /etc/nftables.conf
+nft list ruleset
+grep -vE '^(#|$)' /etc/chrony/chrony.conf
+chronyc tracking
+chronyc sources -v
+dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
+systemctl is-active frr nftables chrony ssh
 CMDS
             ;;
         br-fw)
             cat <<'CMDS'
+ping -c 3 -W 2 172.16.10.1
+ping -c 3 -W 2 172.16.20.2
+ping -c 3 -W 2 192.168.100.2
+ping -c 3 -W 2 192.168.200.2
 hostnamectl
 timedatectl
-ip -br a
-ip r
-sysctl net.ipv4.ip_forward
-id sshuser && sudo -l -U sshuser
-vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip route ospf"
-grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
-nft list ruleset
+cat /etc/hosts
 cat /etc/resolv.conf
+id sshuser && groups sshuser
+cat /etc/sudoers.d/sshuser
+sudo -l -U sshuser
+ip -br -4 a
+ip -4 a
+cat /etc/network/interfaces
+sysctl net.ipv4.ip_forward
+cat /etc/sysctl.d/99-forward.conf
+grep '^ospfd=' /etc/frr/daemons
+vtysh -c "show running-config"
+vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip ospf interface ens3"
+vtysh -c "show ip route ospf"
+ip r
+cat /etc/nftables.conf
+nft list ruleset
+dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
+systemctl is-active frr nftables ssh
 CMDS
             ;;
         hq-srv)
             cat <<'CMDS'
+ping -c 3 -W 2 192.168.100.1
+ping -c 3 -W 2 192.168.200.2
+ping -c 3 -W 2 172.16.20.2
 hostnamectl
 timedatectl
-ip -br a
-id sshuser && sudo -l -U sshuser
-cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
-ss -tulpn | grep -E '2027|53|80|3306'
+cat /etc/hosts
+cat /etc/resolv.conf
+ip -br -4 a
+ip -4 a
+ip r
+cat /etc/network/interfaces
+id sshuser && groups sshuser
+cat /etc/sudoers.d/sshuser
+sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf
+cat /etc/ssh_banner
+ss -tulpn | grep -E ':(2027|53|80|3306|123)\b'
 grep -vE '^(#|$)' /etc/dnsmasq.conf
-dig @192.168.100.2 hq-rtr.au-team.irpo br-rtr.au-team.irpo br-fw.au-team.irpo hq-srv.au-team.irpo hq-cli.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo +short
-dig @192.168.100.2 -x 192.168.100.2 -x 172.16.20.2 +short
-mariadb -e "SHOW DATABASES; SELECT User,Host FROM mysql.user WHERE User='web';"
-curl -s http://127.0.0.1 | grep -o 'DemoTest'
-chronyc sources
-systemctl is-active dnsmasq apache2 mariadb
+for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do printf "%-22s -> %s\n" "$h.au-team.irpo" "$(dig +short @192.168.100.2 "$h.au-team.irpo" A)"; done
+dig +short @192.168.100.2 -x 192.168.100.2
+dig +short @192.168.100.2 -x 172.16.20.2
+dig +short @192.168.100.2 _ldap._tcp.au-team.irpo SRV
+grep -vE '^(#|$)' /etc/chrony/chrony.conf
+chronyc tracking
+chronyc sources -v
+mariadb -e "SHOW DATABASES; SELECT User,Host FROM mysql.user WHERE User='web'; SHOW TABLES IN webdb;"
+ls -la /var/www/html/
+grep -E '^\$(servername|username|dbname)' /var/www/html/index.php
+curl -sI http://127.0.0.1/ | head -n 8
+curl -fsS http://127.0.0.1/
+systemctl is-active dnsmasq chrony mariadb apache2 ssh
 CMDS
             ;;
         br-srv)
             cat <<'CMDS'
+ping -c 3 -W 2 172.16.20.1
+ping -c 3 -W 2 192.168.100.2
+ping -c 3 -W 2 192.168.200.2
 hostnamectl
 timedatectl
-ip -br a
-id sshuser && sudo -l -U sshuser
-cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
-ss -tulpn | grep 2027
+cat /etc/hosts
+cat /etc/resolv.conf
+ip -br -4 a
+ip -4 a
+ip r
+cat /etc/network/interfaces
+id sshuser && groups sshuser
+cat /etc/sudoers.d/sshuser
+sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf
+cat /etc/ssh_banner
+ss -tulpn | grep -E ':(2027|53|88|389|445|8080)\b'
+grep -vE '^(#|$)' /etc/chrony/chrony.conf
+chronyc tracking
+chronyc sources -v
+cat /etc/samba/smb.conf
 samba-tool domain level show
-samba-tool user list
-samba-tool group listmembers hq
 samba-tool domain passwordsettings show
+samba-tool group list | grep -x hq
+samba-tool group listmembers hq
+samba-tool user list
+host -t SRV _ldap._tcp.au-team.irpo 127.0.0.1
+host -t SRV _kerberos._udp.au-team.irpo 127.0.0.1
+for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do host -t A "$h.au-team.irpo" 127.0.0.1; done
+cat /root/testapp/compose.yaml
+docker images
 docker ps
-curl -sI http://127.0.0.1:8080 | head -n 5
+curl -sI http://127.0.0.1:8080/ | head -n 8
+cat /etc/ansible/ansible.cfg
+cat /etc/ansible/hosts
 ansible-inventory --graph
 ansible all -m ping
-chronyc sources
-systemctl is-active samba-ad-dc docker
+systemctl is-active chrony samba-ad-dc docker ssh
 CMDS
             ;;
         hq-cli)
             cat <<'CMDS'
+ping -c 3 -W 2 192.168.200.1
+ping -c 3 -W 2 192.168.100.2
+ping -c 3 -W 2 172.16.20.2
+ping -c 3 -W 2 web.au-team.irpo
 hostnamectl
 timedatectl
-ip -br a
+cat /etc/hosts
 cat /etc/network/interfaces
+ip -br -4 a
+ip -4 a show ens3
+ip r
 cat /etc/resolv.conf
-dig hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo +short
-chronyc sources
+id sshuser && sudo -l -U sshuser
+for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do printf "%-22s -> %s\n" "$h.au-team.irpo" "$(dig +short "$h.au-team.irpo" A)"; done
+dig +short -x 192.168.100.2
+dig +short -x 172.16.20.2
+grep -vE '^(#|$)' /etc/chrony/chrony.conf
+chronyc tracking
+chronyc sources -v
+cat /etc/krb5.conf
 realm list
 id hquser1@au-team.irpo
+id hquser2@au-team.irpo
+getent group hq@au-team.irpo
 cat /etc/sudoers.d/hq-users
 sudo -l -U hquser1@au-team.irpo
-dpkg -l | grep yandex-browser
-ping -c2 172.16.20.2
+curl -sI http://hq-srv.au-team.irpo/ | head -n 5
+curl -fsS http://hq-srv.au-team.irpo/ | grep -o 'DemoTest'
+curl -sI http://br-srv.au-team.irpo:8080/ | head -n 5
+dpkg -s yandex-browser-stable | grep -E '^(Package|Status|Version):'
+systemctl is-active chrony sssd ssh
 CMDS
             ;;
     esac
@@ -877,6 +1002,19 @@ def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
     if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
         launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
     launch_env["HOME"] = "/root"
+    xfconf_bin = shutil.which("xfconf-query")
+    if xfconf_bin:
+        try:
+            subprocess.run(
+                [xfconf_bin, "-c", "xfce4-terminal", "-p", "/scrolling-unlimited", "-n", "-t", "bool", "-s", "true"],
+                check=False,
+                env=launch_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
 
     try:
         subprocess.Popen(
@@ -1135,7 +1273,7 @@ show_remote_defense_outputs() {
         should_run_node "$node" || continue
         resolve_node_auth "$node" || continue
         def_cmds="$(node_defense_cmds "$node")"
-        tty_run_node --allow-fail --timeout 60 "$node" <<<"$def_cmds" || true
+        tty_run_node --allow-fail --timeout 180 "$node" <<<"$def_cmds" || true
         ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then

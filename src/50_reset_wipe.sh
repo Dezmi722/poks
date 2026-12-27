@@ -373,6 +373,19 @@ if SCROLLBACK_PATH.is_file():
         if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
             launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
         launch_env["HOME"] = "/root"
+        xfconf_bin = shutil.which("xfconf-query")
+        if xfconf_bin:
+            try:
+                subprocess.run(
+                    [xfconf_bin, "-c", "xfce4-terminal", "-p", "/scrolling-unlimited", "-n", "-t", "bool", "-s", "true"],
+                    check=False,
+                    env=launch_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
         try:
             subprocess.Popen(
                 [term_bin],
