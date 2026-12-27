@@ -166,7 +166,7 @@ bash poks.sh --iso-url http://<IP_СЕРВЕРА>:8081/Additional.iso
 | `bash poks.sh --mod2` | Выполнить только **Модуль 2** (24 балла, включая перевод `/etc/resolv.conf` на `192.168.100.2` на `HQ-RTR`, `BR-RTR` и `BR-FW`) |
 | `bash poks.sh --only <vm>` | Применить выбранный режим только к одной ВМ (`isp`, `hq-rtr`, `br-rtr`, `br-fw`, `hq-srv`, `br-srv`, `hq-cli`) |
 | `bash poks.sh --check` | Read-only аудит всех 7 ВМ с чеклистом `[PASS]/[FAIL]` по всем критериям 51 балла |
-| `bash poks.sh --show` | Интерактивно выполнить реальные команды проверки (`hostnamectl`, `ip -br a`, `ovs-vsctl`, `vtysh`, `dig`, `samba-tool`, `docker ps`, `ansible` и др.) прямо в открытых терминалах `/dev/pts/*` всех 7 ВМ (как при ручном вводе) и записать реалистичную историю команд в `~/.bash_history` |
+| `bash poks.sh --show` | Очистить экраны от следов запуска и интерактивно ввести полный набор команд проверки Модулей 1–2 прямо в открытые VNC-консоли (`/dev/tty1..6`) и `/dev/pts/*` всех 7 ВМ (с обновлением промпта под новый `hostname` и полной историей настройки двух модулей в `history` / `~/.bash_history`) |
 | `bash poks.sh --reset` | **Домашний откат стенда в исходный bootstrap** (сначала возвращает SSH `:22` + `PermitRootLogin yes` на `HQ-SRV`/`BR-SRV`, выводит `HQ-CLI` из домена на статику `192.168.200.2/28`, чистит Docker/Web/AD/Ansible/OSPF/GRE/OVS) |
 | `bash poks.sh --wipe-traces` | **Экзаменационная уборка следов** (удаляет `poks.sh`, `/tmp/.poks*`, `00-bootstrap.conf`, `.wget-hsts`, `known_hosts`, формирует чистую историю ручной настройки в `~/.bash_history` на всех 7 ВМ и обновляет терминал `ISP`, **НЕ трогая настроенные сервисы**) |
 

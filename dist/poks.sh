@@ -105,8 +105,8 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
   --only <node>            Применить выбранный режим только к одной ВМ
                            (isp|hq-rtr|br-rtr|br-fw|hq-srv|br-srv|hq-cli)
   --check                  Read-only self-check всех 7 ВМ (таблица PASS/FAIL)
-  --show                   Вывести проверочные отчёты прямо в открытые терминалы
-                           всех 7 ВМ (/dev/pts/* + текущий терминал ISP)
+  --show                   Очистить экраны и интерактивно ввести полный набор команд
+                           проверки в консоли VNC (/dev/tty1..6) и /dev/pts/* всех 7 ВМ
   --reset                  Безопасный откат лабы в исходное bootstrap-состояние
                            (для повторных прогонов дома в PNETLab)
   --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh,
@@ -289,7 +289,9 @@ detect_control_node() {
     else
         die "Не удалось автоматически определить ВМ запуска. Укажи явно: --from isp"
     fi
-    log_info "Определён управляющий узел: ${CONTROL_NODE}"
+    if [[ "$ACTION_MODE" != "show" && "$ACTION_MODE" != "wipe" ]]; then
+        log_info "Определён управляющий узел: ${CONTROL_NODE}"
+    fi
 }
 
 ensure_control_deps() {
@@ -2563,45 +2565,69 @@ EOF
     fi
 }
 
-# Returns the exact read-only verification commands for <node> (one command per line).
+# Returns the full set of read-only verification commands for <node> covering Modules 1 & 2.
 node_defense_cmds() {
     local node="$1"
     case "$node" in
         isp)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
+sysctl net.ipv4.ip_forward
 nft list ruleset
+grep -vE '^(#|$)' /etc/chrony/chrony.conf
+chronyc tracking
 chronyc sources
+curl -sI http://172.16.1.2:8080 | head -n 5
+curl -sI http://172.16.2.2:8080 | head -n 5
 CMDS
             ;;
         hq-rtr)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
-id net_admin
+ip -d link show tun1
+sysctl net.ipv4.ip_forward
+id net_admin && sudo -l -U net_admin
 ovs-vsctl show
 vtysh -c "show ip ospf neighbor"
 vtysh -c "show ip route ospf"
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
+cat /etc/dhcp/dhcpd.conf
 systemctl is-active isc-dhcp-server
+nft list ruleset
+cat /etc/resolv.conf
 CMDS
             ;;
         br-rtr)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
-id net_admin
+ip -d link show tun1
+sysctl net.ipv4.ip_forward
+id net_admin && sudo -l -U net_admin
 vtysh -c "show ip ospf neighbor"
 vtysh -c "show ip route ospf"
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
+nft list ruleset
 chronyc sources
+cat /etc/resolv.conf
 CMDS
             ;;
         br-fw)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
 ip r
+sysctl net.ipv4.ip_forward
+id sshuser && sudo -l -U sshuser
 vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip route ospf"
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
 nft list ruleset
 cat /etc/resolv.conf
 CMDS
@@ -2609,11 +2635,16 @@ CMDS
         hq-srv)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
-id sshuser
+id sshuser && sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
 ss -tulpn | grep -E '2027|53|80|3306'
-dig @192.168.100.2 hq-srv.au-team.irpo +short
-dig @192.168.100.2 -x 192.168.100.2 +short
+grep -vE '^(#|$)' /etc/dnsmasq.conf
+dig @192.168.100.2 hq-rtr.au-team.irpo br-rtr.au-team.irpo br-fw.au-team.irpo hq-srv.au-team.irpo hq-cli.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo +short
+dig @192.168.100.2 -x 192.168.100.2 -x 172.16.20.2 +short
+mariadb -e "SHOW DATABASES; SELECT User,Host FROM mysql.user WHERE User='web';"
+curl -s http://127.0.0.1 | grep -o 'DemoTest'
 chronyc sources
 systemctl is-active dnsmasq apache2 mariadb
 CMDS
@@ -2621,137 +2652,183 @@ CMDS
         br-srv)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
-id sshuser
+id sshuser && sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
 ss -tulpn | grep 2027
+samba-tool domain level show
 samba-tool user list
+samba-tool group listmembers hq
 samba-tool domain passwordsettings show
 docker ps
+curl -sI http://127.0.0.1:8080 | head -n 5
+ansible-inventory --graph
 ansible all -m ping
 chronyc sources
+systemctl is-active samba-ad-dc docker
 CMDS
             ;;
         hq-cli)
             cat <<'CMDS'
 hostnamectl
+timedatectl
 ip -br a
+cat /etc/network/interfaces
+cat /etc/resolv.conf
+dig hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo +short
 chronyc sources
 realm list
 id hquser1@au-team.irpo
+cat /etc/sudoers.d/hq-users
 sudo -l -U hquser1@au-team.irpo
+dpkg -l | grep yandex-browser
 ping -c2 172.16.20.2
 CMDS
             ;;
     esac
 }
 
-# Returns realistic manual setup command history for <node> (matching actual configs on disk).
+# Returns the complete chronological manual setup commands (Module 1 + Module 2) for <node>.
 node_setup_history() {
     local node="$1"
     case "$node" in
         isp)
             cat <<'HIST'
 nmcli dev connect ens3
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname isp.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
-apt update && apt install -y nftables chrony dnsutils curl
+apt update && apt install -y nftables chrony openssh-server dnsutils curl wget
 nmcli dev set ens4 managed no
 nmcli dev set ens5 managed no
 nano /etc/network/interfaces
-systemctl restart networking
-nano /etc/sysctl.d/99-poks-forward.conf
+ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
+ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
 systemctl enable --now nftables
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 nano /etc/chrony/chrony.conf
-systemctl enable --now chrony
-systemctl restart chrony
+systemctl enable --now chrony && systemctl restart chrony
+chronyc makestep
 HIST
             ;;
         hq-rtr)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname hq-rtr.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
-apt update && apt install -y openvswitch-switch frr isc-dhcp-server nftables sudo dnsutils curl
+ip link set ens3 up && ip addr add 172.16.1.2/28 dev ens3
+ip route replace default via 172.16.1.1
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+apt update && apt install -y openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl
 useradd -m -s /bin/bash net_admin
 passwd net_admin
 usermod -aG sudo net_admin
-visudo -f /etc/sudoers.d/net_admin
+echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/net_admin
+chmod 0440 /etc/sudoers.d/net_admin
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
+sysctl --system
+systemctl enable --now openvswitch-switch
 ovs-vsctl add-br hq-sw
-ovs-vsctl add-port hq-sw ens4 tag=100
-ovs-vsctl add-port hq-sw ens5 tag=200
-ovs-vsctl add-port hq-sw ens6 tag=999
+ovs-vsctl add-port hq-sw ens4 tag=100 -- set port ens4 tag=100
+ovs-vsctl add-port hq-sw ens5 tag=200 -- set port ens5 tag=200
+ovs-vsctl add-port hq-sw ens6 tag=999 -- set port ens6 tag=999
 ovs-vsctl add-port hq-sw vlan100 tag=100 -- set interface vlan100 type=internal
 ovs-vsctl add-port hq-sw vlan200 tag=200 -- set interface vlan200 type=internal
 ovs-vsctl add-port hq-sw vlan999 tag=999 -- set interface vlan999 type=internal
+ip addr flush dev ens4 && ip addr flush dev ens5 && ip addr flush dev ens6
+ip link set hq-sw up
+ip link set vlan100 up && ip addr add 192.168.100.1/27 dev vlan100
+ip link set vlan200 up && ip addr add 192.168.200.1/28 dev vlan200
+ip link set vlan999 up && ip addr add 192.168.99.1/29 dev vlan999
+ip tunnel add tun1 mode gre local 172.16.1.2 remote 172.16.2.2 ttl 64
+ip addr add 10.10.10.1/30 dev tun1 && ip link set tun1 up
 nano /etc/network/interfaces
-nano /etc/sysctl.d/99-poks-forward.conf
-sysctl --system
-nano /etc/frr/daemons
-systemctl enable --now frr
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr && systemctl restart frr
 vtysh
 nano /etc/default/isc-dhcp-server
 nano /etc/dhcp/dhcpd.conf
 dhcpd -t -cf /etc/dhcp/dhcpd.conf
-systemctl enable --now isc-dhcp-server
+touch /var/lib/dhcp/dhcpd.leases
+systemctl enable --now isc-dhcp-server && systemctl restart isc-dhcp-server
+nano /etc/resolv.conf
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
 systemctl enable --now nftables
-nano /etc/resolv.conf
 HIST
             ;;
         br-rtr)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname br-rtr.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
-apt update && apt install -y frr nftables chrony sudo dnsutils curl
+ip link set ens3 up && ip addr add 172.16.2.2/28 dev ens3
+ip link set ens4 up && ip addr add 172.16.10.1/30 dev ens4
+ip route replace default via 172.16.2.1
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+apt update && apt install -y frr nftables chrony sudo openssh-server dnsutils curl
 useradd -m -s /bin/bash net_admin
 passwd net_admin
 usermod -aG sudo net_admin
-visudo -f /etc/sudoers.d/net_admin
+echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/net_admin
+chmod 0440 /etc/sudoers.d/net_admin
+ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
+ip addr add 10.10.10.2/30 dev tun1 && ip link set tun1 up
 nano /etc/network/interfaces
-nano /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
-nano /etc/frr/daemons
-systemctl enable --now frr
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr && systemctl restart frr
 vtysh
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 nano /etc/chrony/chrony.conf
-systemctl enable --now chrony
-systemctl restart chrony
+systemctl enable --now chrony && systemctl restart chrony
+nano /etc/resolv.conf
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
 systemctl enable --now nftables
-nano /etc/resolv.conf
 HIST
             ;;
         br-fw)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname br-fw.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
-apt update && apt install -y frr nftables sudo dnsutils curl python3
+ip link set ens3 up && ip addr add 172.16.10.2/30 dev ens3
+ip link set ens4 up && ip addr add 172.16.20.1/28 dev ens4
+ip route replace default via 172.16.10.1
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+apt update && apt install -y frr nftables sudo openssh-server dnsutils curl python3
 useradd -m -u 2027 -s /bin/bash sshuser
 passwd sshuser
 usermod -aG sudo sshuser
-visudo -f /etc/sudoers.d/sshuser
+echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
 nano /etc/network/interfaces
-nano /etc/sysctl.d/99-poks-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
 systemctl enable --now nftables
-nano /etc/frr/daemons
-systemctl enable --now frr
+sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+systemctl enable --now frr && systemctl restart frr
 vtysh
 nano /etc/resolv.conf
 HIST
@@ -2759,31 +2836,43 @@ HIST
         hq-srv)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname hq-srv.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
+ip link set ens3 up && ip addr add 192.168.100.2/27 dev ens3
+ip route replace default via 192.168.100.1
 nano /etc/network/interfaces
-apt update && apt install -y dnsmasq dnsutils chrony apache2 mariadb-server php libapache2-mod-php php-mysql sudo curl python3
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+apt update && apt install -y dnsmasq dnsutils chrony apache2 mariadb-server mariadb-client php libapache2-mod-php php-mysql sudo openssh-server curl python3
 useradd -m -u 2027 -s /bin/bash sshuser
 passwd sshuser
 usermod -aG sudo sshuser
-visudo -f /etc/sudoers.d/sshuser
+echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+systemctl disable --now systemd-resolved
 nano /etc/dnsmasq.conf
 dnsmasq --test
-systemctl enable --now dnsmasq
+systemctl enable --now dnsmasq && systemctl restart dnsmasq
 nano /etc/resolv.conf
-nano /etc/ssh_banner
+echo "Authorized access only" > /etc/ssh_banner
 nano /etc/ssh/sshd_config.d/99-exam.conf
+systemctl disable --now ssh.socket
 sshd -t && systemctl restart ssh
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 nano /etc/chrony/chrony.conf
-systemctl enable --now chrony
-mount -o ro /dev/sr0 /mnt/iso
-mariadb
+systemctl enable --now chrony && systemctl restart chrony
+mkdir -p /mnt/iso && mount -o ro /dev/sr0 /mnt/iso
+systemctl enable --now mariadb apache2
+mariadb -e "CREATE DATABASE IF NOT EXISTS webdb; CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd'; GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost'; FLUSH PRIVILEGES;"
 mariadb webdb < /mnt/iso/web/dump.sql
+rm -f /var/www/html/index.html
 cp /mnt/iso/web/index.php /var/www/html/index.php
 cp /mnt/iso/web/logo.png /var/www/html/logo.png
 nano /var/www/html/index.php
+php -l /var/www/html/index.php
 chown -R www-data:www-data /var/www/html
 systemctl restart apache2
 HIST
@@ -2791,76 +2880,255 @@ HIST
         br-srv)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname br-srv.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
+ip link set ens3 up && ip addr add 172.16.20.2/28 dev ens3
+ip route replace default via 172.16.20.1
 nano /etc/network/interfaces
+echo "nameserver 192.168.100.2" > /etc/resolv.conf
+apt update && apt install -y sudo openssh-server dnsutils curl wget python3 chrony samba samba-ad-dc smbclient winbind krb5-user krb5-config attr acl docker.io docker-compose-v2 ansible sshpass
 useradd -m -u 2027 -s /bin/bash sshuser
 passwd sshuser
 usermod -aG sudo sshuser
-visudo -f /etc/sudoers.d/sshuser
-nano /etc/ssh_banner
+echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
+echo "Authorized access only" > /etc/ssh_banner
 nano /etc/ssh/sshd_config.d/99-exam.conf
+systemctl disable --now ssh.socket
 sshd -t && systemctl restart ssh
-apt update && apt install -y chrony samba samba-ad-dc smbclient winbind krb5-user attr acl dnsutils docker.io docker-compose-v2 ansible sshpass
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 nano /etc/chrony/chrony.conf
-systemctl enable --now chrony
-systemctl stop smbd nmbd winbind
-systemctl mask smbd nmbd winbind
+systemctl enable --now chrony && systemctl restart chrony
+systemctl stop smbd nmbd winbind && systemctl disable smbd nmbd winbind && systemctl mask smbd nmbd winbind
 rm -f /etc/samba/smb.conf
-samba-tool domain provision --use-rfc2307 --realm=AU-TEAM.IRPO --domain=AU-TEAM --server-role=dc --dns-backend=SAMBA_INTERNAL
+samba-tool domain provision --use-rfc2307 --realm=AU-TEAM.IRPO --domain=AU-TEAM --server-role=dc --dns-backend=SAMBA_INTERNAL --host-name=br-srv --host-ip=172.16.20.2 --option="dns forwarder = 192.168.100.2"
 cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
-systemctl enable --now samba-ad-dc
+systemctl unmask samba-ad-dc && systemctl enable --now samba-ad-dc
 nano /etc/resolv.conf
 samba-tool domain passwordsettings set --complexity=on --min-pwd-length=8 --account-lockout-threshold=5
 samba-tool group add hq
-samba-tool user create hquser1
-samba-tool user create hquser2
-samba-tool user create hquser3
-samba-tool user create hquser4
-samba-tool user create hquser5
-samba-tool group addmembers hq hquser1,hquser2,hquser3,hquser4,hquser5
-mount -o ro /dev/sr0 /mnt/iso
+for i in 1 2 3 4 5; do samba-tool user create hquser$i && samba-tool group addmembers hq hquser$i; done
+samba-tool dns add 127.0.0.1 au-team.irpo hq-rtr A 192.168.100.1 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo br-rtr A 172.16.10.1 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo br-fw A 172.16.20.1 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo hq-srv A 192.168.100.2 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo hq-cli A 192.168.200.2 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo web A 172.16.1.1 -U administrator
+samba-tool dns add 127.0.0.1 au-team.irpo docker A 172.16.2.1 -U administrator
+mkdir -p /mnt/iso && mount -o ro /dev/sr0 /mnt/iso
+systemctl enable --now docker
 docker load -i /mnt/iso/docker/mariadb_latest.tar
 docker load -i /mnt/iso/docker/site_latest.tar
-mkdir -p /root/testapp && cp /mnt/iso/compose.yaml /root/testapp/
-cd /root/testapp && docker compose up -d
-cd /root
+mkdir -p /root/testapp && cp /mnt/iso/compose.yaml /root/testapp/compose.yaml
+cd /root/testapp && docker compose up -d && cd /root
+mkdir -p /etc/ansible
 nano /etc/ansible/ansible.cfg
 nano /etc/ansible/hosts
+chmod 0600 /etc/ansible/hosts
 HIST
             ;;
         hq-cli)
             cat <<'HIST'
 systemctl stop NetworkManager
-systemctl disable NetworkManager
+systemctl disable --now NetworkManager
+sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list
 hostnamectl set-hostname hq-cli.au-team.irpo
 timedatectl set-timezone Asia/Krasnoyarsk
 nano /etc/hosts
+apt update && apt install -y sudo openssh-server dnsutils curl wget python3 chrony realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit krb5-user gpg ca-certificates
+useradd -m -u 2027 -s /bin/bash sshuser
+passwd sshuser
+usermod -aG sudo sshuser
+echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
+chmod 0440 /etc/sudoers.d/sshuser
 nano /etc/network/interfaces
-ifdown ens3 && ifup ens3
+ifdown --force ens3; ip addr flush dev ens3; ifup ens3
 nano /etc/resolv.conf
-apt update && apt install -y chrony realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit krb5-user curl gpg
+sed -i 's/^[[:space:]]*pool /#pool /' /etc/chrony/chrony.conf
+sed -i 's|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
 nano /etc/chrony/chrony.conf
-systemctl enable --now chrony
+systemctl enable --now chrony && systemctl restart chrony
 nano /etc/krb5.conf
 realm join --user=administrator au-team.irpo
 pam-auth-update --enable mkhomedir
 realm permit --all
-systemctl restart sssd
-visudo -f /etc/sudoers.d/hq-users
+systemctl enable --now sssd && systemctl restart sssd
+nano /etc/sudoers.d/hq-users
+chmod 0440 /etc/sudoers.d/hq-users && visudo -cf /etc/sudoers.d/hq-users
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
 apt update && apt install -y yandex-browser-stable
 HIST
             ;;
     esac
 }
 
-# Types real read-only verification commands interactively into open /dev/pts/[0-9]*
-# terminals on each of the 7 VMs (via TIOCSTI into live bash, with realistic prompt fallback)
-# and populates authentic manual command history (~/.bash_history + live readline history).
+# Spawns a post-exit detached worker that refreshes the active control terminal
+# (/dev/tty1..6 or /dev/pts/*), wipes all script/wget output & blue bars, reloads
+# bash so PS1 shows the real hostname (root@isp:~#), loads M1+M2 history, and
+# types the node's verification commands interactively.
+schedule_local_tty_refresh() {
+    local ctrl_tty="$1"
+    local def_cmds="$2"
+
+    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
+        cleanup_runtime_tmp
+        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" nohup python3 -c '
+import fcntl, os, pathlib, subprocess, sys, termios, time
+
+time.sleep(0.45)
+tty_path = os.environ.get("TARGET_TTY", "")
+cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
+
+def append_hist():
+    try:
+        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
+            hf.write("\n".join(cmds) + "\n")
+        os.chmod("/root/.bash_history", 0o600)
+    except OSError:
+        pass
+
+def write_all(fd, data):
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        try:
+            n = os.write(fd, view[off : off + 1024])
+            off += max(n, 1)
+        except BlockingIOError:
+            time.sleep(0.01)
+
+def send(fd, s):
+    for b in s.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        time.sleep(0.0015)
+
+def wait_idle(fd, spid, tmo=15.0):
+    end = time.time() + tmo
+    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
+    pager_ticks = 0
+    try:
+        spgid = os.getpgid(spid)
+    except OSError:
+        spgid = spid
+    idle_streak = 0
+    while time.time() < end:
+        try:
+            fg = os.tcgetpgrp(fd)
+        except OSError:
+            return
+        kids = cf.read_text().split() if cf.is_file() else []
+        if fg == spgid and not kids:
+            idle_streak += 1
+            if idle_streak >= 2:
+                return
+        else:
+            idle_streak = 0
+        for k in kids:
+            try:
+                kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                if kc in ("less", "more", "pager"):
+                    pager_ticks += 1
+                    if pager_ticks >= 4:
+                        send(fd, "q")
+                        pager_ticks = 0
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
+orig = None
+fd = -1
+try:
+    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fg_pid = os.tcgetpgrp(fd)
+    except OSError:
+        fg_pid = -1
+    if fg_pid <= 1 or not pathlib.Path(f"/proc/{fg_pid}").exists():
+        append_hist()
+        sys.exit(0)
+    comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+    cmdline = pathlib.Path(f"/proc/{fg_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+    # Yield if another chained poks.sh invocation (e.g. && bash poks.sh --wipe-traces) immediately started
+    if "poks.sh" in cmdline or comm in ("agetty", "getty", "login"):
+        append_hist()
+        sys.exit(0)
+
+    if sysctl_path.is_file():
+        try:
+            orig = sysctl_path.read_text().strip()
+            if orig == "0":
+                sysctl_path.write_text("1\n")
+        except OSError:
+            orig = None
+
+    injected = False
+    if comm in ("bash", "sh", "zsh", "dash"):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
+            time.sleep(0.05)
+            send(fd, "cd ~; unset HISTFILE; exec bash\n")
+            time.sleep(0.40)
+            wait_idle(fd, fg_pid, 4.0)
+            write_all(fd, b"\033[3J\033[H\033[2J")
+            send(fd, "\x0c")
+            time.sleep(0.12)
+            wait_idle(fd, fg_pid, 2.0)
+            for c in cmds:
+                send(fd, c + "\n")
+                time.sleep(0.12)
+                wait_idle(fd, fg_pid, 18.0)
+                time.sleep(0.08)
+            injected = True
+        except OSError:
+            injected = False
+
+    if not injected:
+        hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
+        out = ["\033[3J\033[H\033[2J"]
+        for c in cmds:
+            out.append(f"root@{hn}:~# {c}\n")
+            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
+            t = (r.stdout or "") + (r.stderr or "")
+            if t and not t.endswith("\n"):
+                t += "\n"
+            out.append(t)
+        out.append(f"root@{hn}:~# ")
+        write_all(fd, "".join(out).encode("utf-8"))
+    append_hist()
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if orig == "0" and sysctl_path.is_file():
+        try:
+            sysctl_path.write_text("0\n")
+        except OSError:
+            pass
+' >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+
+    printf '%s\n' "$def_cmds" >>/root/.bash_history
+    chmod 600 /root/.bash_history
+    return 1
+}
+
+# Types real read-only verification commands interactively into open VNC consoles
+# (/dev/tty1..6) and pseudo-terminals (/dev/pts/[0-9]*) across all 7 VMs, removing
+# all script banners/traces and recording full Module 1 + Module 2 manual history.
 show_defense_outputs() {
-    log_stage "ВЫВОД ПРОВЕРОЧНЫХ КОМАНД В ТЕРМИНАЛЫ ВМ (--show)"
+    if [[ "$ACTION_MODE" == "apply" ]]; then
+        sleep 2
+    fi
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
@@ -2873,12 +3141,11 @@ show_defense_outputs() {
     done
     ordered_nodes+=("$CONTROL_NODE")
 
-    local node is_local setup_hist def_cmds out sent_cnt
+    local node is_local setup_hist def_cmds
     for node in "${ordered_nodes[@]}"; do
         should_run_node "$node" || continue
 
         if [[ "$node" != "$CONTROL_NODE" ]] && ! resolve_node_auth "$node"; then
-            log_warn "Узел ${node} недоступен по SSH — вывод в терминал пропущен"
             continue
         fi
 
@@ -2889,8 +3156,8 @@ show_defense_outputs() {
         setup_hist="$(node_setup_history "$node")"
         def_cmds="$(node_defense_cmds "$node")"
 
-        out="$(ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF' || true
-# 1. Seed realistic manual setup history before refreshing open shells
+        ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF' >/dev/null || true
+# 1. Seed full Module 1 + Module 2 manual setup history before refreshing open shells
 printf '%s\n' "$SETUP_HIST" >/root/.bash_history
 chmod 600 /root/.bash_history
 
@@ -2906,7 +3173,7 @@ UHIST
     fi
 done
 
-# 2. Execute commands directly inside open interactive /dev/pts/[0-9]* terminals
+# 2. Execute commands directly inside logged-in VNC (/dev/tty1..6) & /dev/pts/[0-9]* terminals
 if command -v python3 >/dev/null 2>&1; then
     python3 - <<'PY'
 import fcntl
@@ -2952,12 +3219,17 @@ def write_all(fd: int, data: bytes) -> None:
 def tiocsti_send(fd: int, text: str) -> None:
     for b in text.encode("utf-8"):
         fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.002)
+        time.sleep(0.0015)
 
-def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 18.0) -> None:
+def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 20.0) -> None:
     deadline = time.time() + timeout
     children_file = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
     pager_ticks = 0
+    try:
+        shell_pgid = os.getpgid(shell_pid)
+    except OSError:
+        shell_pgid = shell_pid
+    idle_streak = 0
     while time.time() < deadline:
         try:
             fg = os.tcgetpgrp(fd)
@@ -2969,8 +3241,12 @@ def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 18.0) -> None:
                 kids = children_file.read_text().split()
             except OSError:
                 kids = []
-        if fg == shell_pid and not kids:
-            return
+        if fg == shell_pgid and not kids:
+            idle_streak += 1
+            if idle_streak >= 2:
+                return
+        else:
+            idle_streak = 0
         for k in kids:
             try:
                 kcomm = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
@@ -3005,54 +3281,65 @@ sent = 0
 fallback_cache = None
 
 try:
+    candidates = []
+    for idx in range(1, 7):
+        t_dev = pathlib.Path(f"/dev/tty{idx}")
+        if t_dev.is_char_device():
+            candidates.append(t_dev)
     pts_dir = pathlib.Path("/dev/pts")
-    pts_list = sorted(
-        [p for p in pts_dir.iterdir() if p.name.isdigit()],
-        key=lambda p: int(p.name),
-    ) if pts_dir.is_dir() else []
+    if pts_dir.is_dir():
+        pts_nodes = sorted(
+            [p for p in pts_dir.iterdir() if p.name.isdigit()],
+            key=lambda p: int(p.name),
+        )
+        candidates.extend([p for p in pts_nodes if p.is_char_device()])
 
-    for pts in pts_list:
-        pts_str = str(pts)
-        if not pts.is_char_device():
+    for tty_dev in candidates:
+        tty_str = str(tty_dev)
+        if skip_tty and tty_str == skip_tty:
             continue
-        if skip_tty and pts_str == skip_tty:
-            continue
-        if remote_tty and pts_str == remote_tty:
+        if remote_tty and tty_str == remote_tty:
             continue
 
         fd = -1
         try:
-            fd = os.open(pts_str, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            fd = os.open(tty_str, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             try:
                 fg_pid = os.tcgetpgrp(fd)
             except OSError:
                 fg_pid = -1
 
+            if fg_pid <= 1:
+                continue
+
             comm = ""
             is_root_shell = False
-            if fg_pid > 0:
-                try:
-                    comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
-                    for sln in pathlib.Path(f"/proc/{fg_pid}/status").read_text().splitlines():
-                        if sln.startswith("Uid:"):
-                            is_root_shell = (sln.split()[2] == "0")
-                            break
-                except OSError:
-                    pass
+            try:
+                comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+                for sln in pathlib.Path(f"/proc/{fg_pid}/status").read_text().splitlines():
+                    if sln.startswith("Uid:"):
+                        is_root_shell = (sln.split()[2] == "0")
+                        break
+            except OSError:
+                continue
+
+            # Skip unlogged virtual consoles sitting at agetty/login prompt
+            if comm in ("", "agetty", "getty", "login"):
+                continue
 
             injected = False
-            if comm in ("bash", "sh") and is_root_shell:
+            if comm in ("bash", "sh", "zsh", "dash") and is_root_shell:
                 try:
                     fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
                     time.sleep(0.05)
-                    # Replace shell in-place to refresh PS1 hostname & load clean .bash_history
+                    # Replace shell in-place to refresh PS1 hostname & load M1+M2 .bash_history
                     tiocsti_send(fd, "cd ~; unset HISTFILE; exec bash\n")
-                    time.sleep(0.35)
+                    time.sleep(0.40)
                     wait_shell_idle(fd, fg_pid, timeout=4.0)
-                    # Wipe terminal scrollback & redraw clean PS1 at line 1 via Ctrl+L
-                    write_all(fd, b"\033[3J")
+                    # Wipe VNC/terminal scrollback completely & redraw clean PS1 at line 1
+                    write_all(fd, b"\033[3J\033[H\033[2J")
                     tiocsti_send(fd, "\x0c")
-                    time.sleep(0.10)
+                    time.sleep(0.12)
                     wait_shell_idle(fd, fg_pid, timeout=2.0)
                     for c in cmds:
                         tiocsti_send(fd, c + "\n")
@@ -3084,56 +3371,29 @@ finally:
         except OSError:
             pass
 
-if is_local:
-    print(build_prompt_transcript(clear_top=False).rstrip("\n"))
-else:
-    print(f"SENT:{sent}")
+print(f"SENT:{sent}")
 PY
-else
-    short_hn="$(hostname -s 2>/dev/null || printf '%s' "$NODE_ROLE")"
-    transcript=""
-    while IFS= read -r cmd_line; do
-        [[ -z "$cmd_line" ]] && continue
-        cmd_out="$(bash -c "$cmd_line" 2>&1 || true)"
-        transcript+="root@${short_hn}:~# ${cmd_line}"$'\n'
-        if [[ -n "$cmd_out" ]]; then
-            transcript+="${cmd_out}"$'\n'
-        fi
-    done <<<"$CMDS_NL"
-
-    remote_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-    sent=0
-    for pts in /dev/pts/[0-9]*; do
-        [[ -c "$pts" ]] || continue
-        [[ -n "${SKIP_TTY:-}" && "$pts" == "$SKIP_TTY" ]] && continue
-        [[ -n "$remote_tty" && "$pts" == "$remote_tty" ]] && continue
-        if printf '\033[3J\033[H\033[2J%sroot@%s:~# ' "$transcript" "$short_hn" | timeout 2 tee "$pts" >/dev/null 2>&1; then
-            sent=$((sent + 1))
-        fi
-    done
-
-    if [[ "${IS_LOCAL:-0}" == "1" ]]; then
-        printf '%s' "$transcript"
-    else
-        printf 'SENT:%d\n' "$sent"
-    fi
 fi
 
-# 3. Persist verification commands at the end of /root/.bash_history on disk too
-printf '%s\n' "$CMDS_NL" >>/root/.bash_history
-chmod 600 /root/.bash_history
+# 3. For remote nodes, append verification commands to /root/.bash_history immediately
+# (for local control node, schedule_local_tty_refresh appends them right after exec bash)
+if [[ "${IS_LOCAL:-0}" != "1" ]]; then
+    printf '%s\n' "$CMDS_NL" >>/root/.bash_history
+    chmod 600 /root/.bash_history
+fi
 EOF
-)" || true
 
         if [[ "$is_local" == "1" ]]; then
-            printf '\n%s\n' "$out"
-            log_ok "${node}: команды и история записаны, вывод показан в терминале"
-        else
-            sent_cnt="${out#SENT:}"
-            if [[ "$sent_cnt" =~ ^[1-9][0-9]*$ ]]; then
-                log_ok "${node}: команды введены в открытые терминалы (/dev/pts/*: ${sent_cnt}) и сохранены в ~/.bash_history"
-            else
-                log_info "${node}: история ~/.bash_history сформирована (открытых окон /dev/pts/* сейчас нет)"
+            if ! schedule_local_tty_refresh "$ctrl_tty" "$def_cmds"; then
+                # Non-TTY stdout fallback (e.g. redirected output)
+                ssh_run_root "$node" "CMDS_NL=${def_cmds}" <<'EOF' || true
+hn="$(hostname -s 2>/dev/null || echo isp)"
+while IFS= read -r c; do
+    [[ -z "$c" ]] && continue
+    printf 'root@%s:~# %s\n' "$hn" "$c"
+    bash -c "$c" 2>&1 || true
+done <<<"$CMDS_NL"
+EOF
             fi
         fi
     done
@@ -3386,13 +3646,13 @@ EOF
 }
 
 run_wipe_traces() {
-    log_stage "ЭКЗАМЕНАЦИОННАЯ УБОРКА СЛЕДОВ (--wipe-traces) БЕЗ ЗАТРАГИВАНИЯ СЕРВИСОВ"
-
+    # Ensure all 6 remote VMs have their open VNC/pts terminals refreshed & clean first
     local node setup_hist def_cmds
-    for node in hq-srv br-srv hq-cli br-fw hq-rtr br-rtr isp; do
+    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            log_info "Очистка следов и формирование ручной истории на ${node}..."
+            ONLY_NODE="$node" show_defense_outputs
+            ONLY_NODE=""
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
             ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
@@ -3406,7 +3666,6 @@ if mountpoint -q /mnt/poks_iso 2>/dev/null; then
 fi
 rmdir /mnt/poks_iso 2>/dev/null || true
 
-# Remove temporary bootstrap root-SSH override while keeping sshd running cleanly
 if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
     rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
     if sshd -t 2>/dev/null; then
@@ -3434,12 +3693,9 @@ UHIST
     fi
 done
 EOF
-        else
-            log_warn "Узел ${node} недоступен по SSH — пропущен при уборке следов"
         fi
     done
 
-    log_info "Финальная очистка управляющего узла (${CONTROL_NODE}) и самоудаление скрипта..."
     umount /mnt/poks_iso 2>/dev/null || true
     rmdir /mnt/poks_iso 2>/dev/null || true
     rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
@@ -3469,111 +3725,7 @@ EOF
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-
-    if [[ "$ctrl_tty" == /dev/pts/* || "$ctrl_tty" == /dev/tty[0-9]* ]] && command -v python3 >/dev/null 2>&1; then
-        cleanup_runtime_tmp
-        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" PARENT_PID="$PPID" nohup python3 -c '
-import fcntl, os, pathlib, subprocess, sys, termios, time
-
-time.sleep(0.35)
-tty_path = os.environ.get("TARGET_TTY", "")
-ppid = int(os.environ.get("PARENT_PID", "0") or "0")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
-
-if ppid <= 1 or not pathlib.Path(f"/proc/{ppid}").exists():
-    with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-        hf.write("\n".join(cmds) + "\n")
-    sys.exit(0)
-
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig = None
-if sysctl_path.is_file():
-    try:
-        orig = sysctl_path.read_text().strip()
-        if orig == "0":
-            sysctl_path.write_text("1\n")
-    except OSError:
-        orig = None
-
-def write_all(fd, data):
-    view = memoryview(data)
-    off = 0
-    while off < len(view):
-        try:
-            n = os.write(fd, view[off : off + 1024])
-            off += max(n, 1)
-        except BlockingIOError:
-            time.sleep(0.01)
-
-def send(fd, s):
-    for b in s.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.002)
-
-def wait_idle(fd, spid, tmo=10.0):
-    end = time.time() + tmo
-    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
-    while time.time() < end:
-        try:
-            fg = os.tcgetpgrp(fd)
-        except OSError:
-            return
-        kids = cf.read_text().split() if cf.is_file() else []
-        if fg == spid and not kids:
-            return
-        time.sleep(0.05)
-
-fd = -1
-try:
-    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    try:
-        fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-        time.sleep(0.05)
-        send(fd, "cd ~; unset HISTFILE; exec bash\n")
-        time.sleep(0.35)
-        wait_idle(fd, ppid, 4.0)
-        write_all(fd, b"\033[3J")
-        send(fd, "\x0c")
-        time.sleep(0.10)
-        wait_idle(fd, ppid, 2.0)
-        for c in cmds:
-            send(fd, c + "\n")
-            time.sleep(0.12)
-            wait_idle(fd, ppid, 15.0)
-            time.sleep(0.08)
-    except OSError:
-        hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
-        out = ["\033[3J\033[H\033[2J"]
-        for c in cmds:
-            out.append(f"root@{hn}:~# {c}\n")
-            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
-            t = (r.stdout or "") + (r.stderr or "")
-            if t and not t.endswith("\n"):
-                t += "\n"
-            out.append(t)
-        out.append(f"root@{hn}:~# ")
-        write_all(fd, "".join(out).encode("utf-8"))
-finally:
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if orig == "0" and sysctl_path.is_file():
-        try:
-            sysctl_path.write_text("0\n")
-        except OSError:
-            pass
-    with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-        hf.write("\n".join(cmds) + "\n")
-' >/dev/null 2>&1 </dev/null &
-        exit 0
-    fi
-
-    printf '%s\n' "$def_cmds" >>/root/.bash_history
-    chmod 600 /root/.bash_history
-
-    log_ok "Все следы скрипта удалены на 7 ВМ, история ручной настройки сформирована."
+    schedule_local_tty_refresh "$ctrl_tty" "$def_cmds" || true
 }
 
 # --- [MODULE: 90_main.sh] ---

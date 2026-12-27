@@ -69,7 +69,9 @@ detect_control_node() {
     else
         die "Не удалось автоматически определить ВМ запуска. Укажи явно: --from isp"
     fi
-    log_info "Определён управляющий узел: ${CONTROL_NODE}"
+    if [[ "$ACTION_MODE" != "show" && "$ACTION_MODE" != "wipe" ]]; then
+        log_info "Определён управляющий узел: ${CONTROL_NODE}"
+    fi
 }
 
 ensure_control_deps() {

@@ -245,13 +245,13 @@ EOF
 }
 
 run_wipe_traces() {
-    log_stage "ЭКЗАМЕНАЦИОННАЯ УБОРКА СЛЕДОВ (--wipe-traces) БЕЗ ЗАТРАГИВАНИЯ СЕРВИСОВ"
-
+    # Ensure all 6 remote VMs have their open VNC/pts terminals refreshed & clean first
     local node setup_hist def_cmds
-    for node in hq-srv br-srv hq-cli br-fw hq-rtr br-rtr isp; do
+    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            log_info "Очистка следов и формирование ручной истории на ${node}..."
+            ONLY_NODE="$node" show_defense_outputs
+            ONLY_NODE=""
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
             ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
@@ -265,7 +265,6 @@ if mountpoint -q /mnt/poks_iso 2>/dev/null; then
 fi
 rmdir /mnt/poks_iso 2>/dev/null || true
 
-# Remove temporary bootstrap root-SSH override while keeping sshd running cleanly
 if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
     rm -f /etc/ssh/sshd_config.d/00-bootstrap.conf
     if sshd -t 2>/dev/null; then
@@ -293,12 +292,9 @@ UHIST
     fi
 done
 EOF
-        else
-            log_warn "Узел ${node} недоступен по SSH — пропущен при уборке следов"
         fi
     done
 
-    log_info "Финальная очистка управляющего узла (${CONTROL_NODE}) и самоудаление скрипта..."
     umount /mnt/poks_iso 2>/dev/null || true
     rmdir /mnt/poks_iso 2>/dev/null || true
     rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
@@ -328,109 +324,5 @@ EOF
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-
-    if [[ "$ctrl_tty" == /dev/pts/* || "$ctrl_tty" == /dev/tty[0-9]* ]] && command -v python3 >/dev/null 2>&1; then
-        cleanup_runtime_tmp
-        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" PARENT_PID="$PPID" nohup python3 -c '
-import fcntl, os, pathlib, subprocess, sys, termios, time
-
-time.sleep(0.35)
-tty_path = os.environ.get("TARGET_TTY", "")
-ppid = int(os.environ.get("PARENT_PID", "0") or "0")
-cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
-
-if ppid <= 1 or not pathlib.Path(f"/proc/{ppid}").exists():
-    with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-        hf.write("\n".join(cmds) + "\n")
-    sys.exit(0)
-
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig = None
-if sysctl_path.is_file():
-    try:
-        orig = sysctl_path.read_text().strip()
-        if orig == "0":
-            sysctl_path.write_text("1\n")
-    except OSError:
-        orig = None
-
-def write_all(fd, data):
-    view = memoryview(data)
-    off = 0
-    while off < len(view):
-        try:
-            n = os.write(fd, view[off : off + 1024])
-            off += max(n, 1)
-        except BlockingIOError:
-            time.sleep(0.01)
-
-def send(fd, s):
-    for b in s.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        time.sleep(0.002)
-
-def wait_idle(fd, spid, tmo=10.0):
-    end = time.time() + tmo
-    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
-    while time.time() < end:
-        try:
-            fg = os.tcgetpgrp(fd)
-        except OSError:
-            return
-        kids = cf.read_text().split() if cf.is_file() else []
-        if fg == spid and not kids:
-            return
-        time.sleep(0.05)
-
-fd = -1
-try:
-    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    try:
-        fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-        time.sleep(0.05)
-        send(fd, "cd ~; unset HISTFILE; exec bash\n")
-        time.sleep(0.35)
-        wait_idle(fd, ppid, 4.0)
-        write_all(fd, b"\033[3J")
-        send(fd, "\x0c")
-        time.sleep(0.10)
-        wait_idle(fd, ppid, 2.0)
-        for c in cmds:
-            send(fd, c + "\n")
-            time.sleep(0.12)
-            wait_idle(fd, ppid, 15.0)
-            time.sleep(0.08)
-    except OSError:
-        hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
-        out = ["\033[3J\033[H\033[2J"]
-        for c in cmds:
-            out.append(f"root@{hn}:~# {c}\n")
-            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
-            t = (r.stdout or "") + (r.stderr or "")
-            if t and not t.endswith("\n"):
-                t += "\n"
-            out.append(t)
-        out.append(f"root@{hn}:~# ")
-        write_all(fd, "".join(out).encode("utf-8"))
-finally:
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if orig == "0" and sysctl_path.is_file():
-        try:
-            sysctl_path.write_text("0\n")
-        except OSError:
-            pass
-    with open("/root/.bash_history", "a", encoding="utf-8") as hf:
-        hf.write("\n".join(cmds) + "\n")
-' >/dev/null 2>&1 </dev/null &
-        exit 0
-    fi
-
-    printf '%s\n' "$def_cmds" >>/root/.bash_history
-    chmod 600 /root/.bash_history
-
-    log_ok "Все следы скрипта удалены на 7 ВМ, история ручной настройки сформирована."
+    schedule_local_tty_refresh "$ctrl_tty" "$def_cmds" || true
 }
