@@ -716,16 +716,22 @@ EOF
 emit_local_refresh_py() {
     cat <<'PYTHON'
 import base64
+import errno
 import fcntl
 import os
 import pathlib
+import pty
 import re
+import select
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import termios
 import time
 
-time.sleep(0.45)
+time.sleep(0.50)
 tty_path = os.environ.get("TARGET_TTY", "")
 raw_b64 = os.environ.get("SCRIPT_B64", "")
 script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
@@ -772,154 +778,193 @@ statements = split_statements(script_text)
 
 
 def write_hist() -> None:
+    clean = [s for s in statements if s.strip() not in ("exec bash", "history -a && exec bash")]
     try:
         with open("/root/.bash_history", "w", encoding="utf-8") as hf:
-            hf.write("\n".join(statements) + "\n")
+            hf.write("\n".join(clean) + "\n")
         os.chmod("/root/.bash_history", 0o600)
     except OSError:
         pass
 
 
-def write_all(fd: int, data: bytes) -> None:
+def has_chained_poks_on_tty(tpath: str) -> bool:
+    own_pid = os.getpid()
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        if pid == own_pid:
+            continue
+        try:
+            fd1 = os.readlink(str(pdir / "fd" / "1"))
+            if fd1 != tpath:
+                continue
+            cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+            if "poks.sh" in cmdline:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def write_all(fd: int, data: bytes) -> bool:
     view = memoryview(data)
     off = 0
+    tries = 0
     while off < len(view):
         try:
-            n = os.write(fd, view[off : off + 1024])
+            n = os.write(fd, view[off : off + 2048])
             off += max(n, 1)
+            tries = 0
         except BlockingIOError:
+            tries += 1
+            if tries > 100:
+                return False
             time.sleep(0.01)
-
-
-def send(fd: int, text: str, char_delay: float = 0.0005) -> None:
-    for b in text.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        if char_delay > 0:
-            time.sleep(char_delay)
-
-
-def is_idle(fd: int, spid: int) -> bool:
-    try:
-        spgid = os.getpgid(spid)
-        fg = os.tcgetpgrp(fd)
-    except OSError:
-        return True
-    if fg != spgid:
-        return False
-    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
-    if cf.is_file():
-        try:
-            kids = cf.read_text().split()
-            if kids:
-                for k in kids:
-                    try:
-                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                        if kc in ("less", "more", "pager"):
-                            send(fd, "q", 0.0)
-                    except OSError:
-                        pass
-                return False
         except OSError:
-            pass
-    wf = pathlib.Path(f"/proc/{spid}/wchan")
-    if wf.is_file():
-        try:
-            if "wait" in wf.read_text().strip():
-                return False
-        except OSError:
-            pass
+            return False
     return True
 
 
-def wait_idle(fd: int, spid: int, tmo: float = 60.0) -> None:
-    end = time.time() + tmo
-    streak = 0
-    while time.time() < end:
-        if not pathlib.Path(f"/proc/{spid}").exists():
-            return
-        if is_idle(fd, spid):
-            streak += 1
-            if streak >= 3:
-                return
-        else:
-            streak = 0
+def type_line_visibly(fd: int, text: str, is_continuation: bool) -> None:
+    if is_continuation:
+        write_all(fd, b"> ")
+        chunk_sz = 4
+        delay = 0.004
+    else:
+        chunk_sz = 3 if len(text) > 90 else 2
+        delay = 0.007 if len(text) > 90 else 0.009
+
+    idx = 0
+    n = len(text)
+    while idx < n:
+        write_all(fd, text[idx : idx + chunk_sz].encode("utf-8"))
+        idx += chunk_sz
+        time.sleep(delay)
+    if not is_continuation:
         time.sleep(0.04)
+    write_all(fd, b"\n")
 
 
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig: str | None = None
+def exec_in_pty(fd: int, stmt: str, rows: int, cols: int) -> None:
+    if stmt.strip() in ("exec bash", "history -a && exec bash"):
+        time.sleep(0.06)
+        return
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+    os.set_blocking(master_fd, False)
+
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    env["PAGER"] = "cat"
+    env["SYSTEMD_PAGER"] = "cat"
+    env["VTYSH_PAGER"] = "cat"
+    env["TERM"] = "xterm-256color"
+    env["HOME"] = "/root"
+    env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+    proc = subprocess.Popen(
+        ["bash", "-c", stmt],
+        stdin=subprocess.DEVNULL,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd="/root",
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    saw_output = False
+    last_ended_nl = True
+    deadline = time.time() + 180.0
+    try:
+        while True:
+            if time.time() > deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.kill()
+                break
+            rlist, _, _ = select.select([master_fd], [], [], 0.05)
+            if rlist:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if chunk:
+                    saw_output = True
+                    last_ended_nl = chunk.endswith(b"\n")
+                    write_all(fd, chunk)
+                    continue
+            if proc.poll() is not None:
+                for _ in range(4):
+                    rl2, _, _ = select.select([master_fd], [], [], 0.02)
+                    if not rl2:
+                        break
+                    try:
+                        chunk2 = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk2:
+                        break
+                    saw_output = True
+                    last_ended_nl = chunk2.endswith(b"\n")
+                    write_all(fd, chunk2)
+                break
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+    if saw_output and not last_ended_nl:
+        write_all(fd, b"\n")
+    proc.wait()
+
+
+write_hist()
+if not tty_path or has_chained_poks_on_tty(tty_path):
+    sys.exit(0)
+
 fd = -1
 try:
-    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY)
+    rows, cols = 24, 80
     try:
-        fg_pid = os.tcgetpgrp(fd)
+        raw_ws = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        r_ws, c_ws, _, _ = struct.unpack("HHHH", raw_ws)
+        if r_ws >= 10 and c_ws >= 40:
+            rows, cols = r_ws, c_ws
     except OSError:
-        fg_pid = -1
-    if fg_pid <= 1 or not pathlib.Path(f"/proc/{fg_pid}").exists():
-        write_hist()
-        sys.exit(0)
-    comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
-    cmdline = pathlib.Path(f"/proc/{fg_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-    if "poks.sh" in cmdline or comm in ("agetty", "getty", "login"):
-        write_hist()
-        sys.exit(0)
+        pass
 
-    if sysctl_path.is_file():
-        try:
-            orig = sysctl_path.read_text().strip()
-            if orig == "0":
-                sysctl_path.write_text("1\n")
-        except OSError:
-            orig = None
+    write_all(fd, b"\033[3J\033[H\033[2J")
+    for stmt in statements:
+        short_hn = socket.gethostname().split(".")[0] or "isp"
+        write_all(fd, f"root@{short_hn}:~# ".encode())
+        lines = stmt.splitlines()
+        for l_idx, ln in enumerate(lines):
+            type_line_visibly(fd, ln, is_continuation=(l_idx > 0))
+        exec_in_pty(fd, stmt, rows, cols)
+        time.sleep(0.05)
 
-    injected = False
-    if comm in ("bash", "sh", "zsh", "dash"):
-        try:
-            write_hist()
-            fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-            time.sleep(0.05)
-            send(fd, "cd ~; unset HISTFILE; exec bash\n")
-            time.sleep(0.45)
-            wait_idle(fd, fg_pid, 6.0)
-            write_all(fd, b"\033[3J\033[H\033[2J")
-            send(fd, "\x0c")
-            time.sleep(0.12)
-            wait_idle(fd, fg_pid, 3.0)
-            for stmt in statements:
-                lines = stmt.splitlines()
-                for l_idx, ln in enumerate(lines):
-                    send(fd, ln + "\n", char_delay=0.0005)
-                    if l_idx + 1 < len(lines):
-                        time.sleep(0.025)
-                time.sleep(0.10)
-                wait_idle(fd, fg_pid, 120.0)
-                time.sleep(0.05)
-            injected = True
-        except OSError:
-            injected = False
-
-    if not injected:
-        hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
-        out = ["\033[3J\033[H\033[2J"]
-        for stmt in statements:
-            out.append(f"root@{hn}:~# {stmt}\n")
-            r = subprocess.run(["bash", "-c", stmt], check=False, capture_output=True, text=True)
-            t = (r.stdout or "") + (r.stderr or "")
-            if t and not t.endswith("\n"):
-                t += "\n"
-            out.append(t)
-        out.append(f"root@{hn}:~# ")
-        write_all(fd, "".join(out).encode("utf-8"))
+    short_hn = socket.gethostname().split(".")[0] or "isp"
+    write_all(fd, f"root@{short_hn}:~# ".encode())
     write_hist()
+except OSError:
+    pass
 finally:
     if fd >= 0:
         try:
             os.close(fd)
-        except OSError:
-            pass
-    if orig == "0" and sysctl_path.is_file():
-        try:
-            sysctl_path.write_text("0\n")
         except OSError:
             pass
 PYTHON
@@ -980,7 +1025,7 @@ show_defense_outputs() {
         if [[ "$node" != "$CONTROL_NODE" ]]; then
             resolve_node_auth "$node" || continue
             def_cmds="$(node_defense_cmds "$node")"
-            tty_run_node --timeout 60 "$node" <<<"$def_cmds" || true
+            tty_run_node --allow-fail --timeout 60 "$node" <<<"$def_cmds" || true
             ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then

@@ -481,16 +481,23 @@ EOF
     die "Таймаут завершения фоновой транзакции '${tag}' на '${node}'"
 }
 
-# Outputs the standalone Python TTY live-typing worker (single source of truth
-# for both synchronous and detached network/SSH-disrupting transactions).
+# Outputs the standalone Kernel-6.12-compatible Python PTY live-typing worker
+# (works natively when CONFIG_LEGACY_TIOCSTI is disabled, without os.tcgetpgrp).
 emit_tty_worker_py() {
     cat <<'PYTHON'
 import base64
+import contextlib
+import errno
 import fcntl
 import os
 import pathlib
+import pty
 import re
+import select
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -499,12 +506,16 @@ import time
 raw_b64 = os.environ.get("SCRIPT_B64", "")
 stmt_timeout = float(os.environ.get("STMT_TIMEOUT", "600"))
 is_control = os.environ.get("IS_CONTROL", "0") == "1"
-skip_tty = os.environ.get("SKIP_TTY", "")
+ctrl_tty = os.environ.get("CTRL_TTY", "")
+allow_fail = os.environ.get("ALLOW_FAIL", "0") == "1"
 
 script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
 script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
 
 HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
+VT_TTY_RE = re.compile(r"^/dev/tty[1-6]$")
+SCROLLBACK_PATH = pathlib.Path("/tmp/.poks_scrollback")
+PTS_SEEN_PATH = pathlib.Path("/tmp/.poks_pts_seen")
 
 
 def split_statements(text: str) -> list[str]:
@@ -582,49 +593,35 @@ def get_own_tty() -> str:
     return ""
 
 
-def try_open_shell_tty(tty_path: str, own_tty: str, require_no_sshd: bool) -> tuple[int, str, int] | None:
-    if (skip_tty and tty_path == skip_tty) or (own_tty and tty_path == own_tty):
-        return None
-    fd = -1
-    try:
-        fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        fg_pid = os.tcgetpgrp(fd)
-        if fg_pid <= 1:
-            os.close(fd)
-            return None
-        comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
-        if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(fg_pid) != 0:
-            os.close(fd)
-            return None
-        if require_no_sshd and has_sshd_ancestor(fg_pid):
-            os.close(fd)
-            return None
-        return (fd, tty_path, fg_pid)
-    except OSError:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        return None
+def discover_local_shell_ttys(own_tty: str) -> tuple[list[str], list[str]]:
+    pts_set: set[str] = set()
+    vt_set: set[str] = set()
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(pid) != 0:
+                continue
+            fd0 = os.readlink(str(pdir / "fd" / "0"))
+        except OSError:
+            continue
+        if own_tty and fd0 == own_tty:
+            continue
+        if fd0.startswith("/dev/pts/"):
+            suffix = fd0.rsplit("/", 1)[-1]
+            if suffix.isdigit() and not has_sshd_ancestor(pid):
+                pts_set.add(fd0)
+        elif VT_TTY_RE.match(fd0):
+            vt_set.add(fd0)
+
+    pts_list = sorted(pts_set, key=lambda s: int(s.rsplit("/", 1)[-1]))
+    vt_list = sorted(vt_set)
+    return pts_list, vt_list
 
 
-def scan_pts_shells(own_tty: str) -> tuple[int, str, int] | None:
-    pts_dir = pathlib.Path("/dev/pts")
-    if not pts_dir.is_dir():
-        return None
-    nodes = sorted(
-        [p for p in pts_dir.iterdir() if p.name.isdigit() and p.is_char_device()],
-        key=lambda p: int(p.name),
-    )
-    for p in nodes:
-        hit = try_open_shell_tty(str(p), own_tty, require_no_sshd=True)
-        if hit is not None:
-            return hit
-    return None
-
-
-def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
+def try_launch_x11_terminal(own_tty: str) -> list[str]:
     term_bin = None
     for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
         found = shutil.which(cand)
@@ -632,7 +629,7 @@ def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
             term_bin = found
             break
     if not term_bin:
-        return None
+        return []
 
     desk_env: dict[str, str] | None = None
     for pdir in pathlib.Path("/proc").iterdir():
@@ -658,7 +655,7 @@ def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
                 continue
 
     if not desk_env:
-        return None
+        return []
 
     launch_env = os.environ.copy()
     launch_env["DISPLAY"] = desk_env["DISPLAY"]
@@ -679,91 +676,202 @@ def try_launch_x11_terminal(own_tty: str) -> tuple[int, str, int] | None:
             start_new_session=True,
         )
     except OSError:
-        return None
+        return []
 
     deadline = time.time() + 4.0
     while time.time() < deadline:
         time.sleep(0.15)
-        hit = scan_pts_shells(own_tty)
-        if hit is not None:
-            time.sleep(0.25)
-            return hit
-    return None
+        pts_list, _vt_list = discover_local_shell_ttys(own_tty)
+        if pts_list:
+            time.sleep(0.30)
+            return pts_list
+    return []
 
 
-def find_target_tty() -> tuple[int, str, int] | None:
-    own_tty = get_own_tty()
-    hit = scan_pts_shells(own_tty)
-    if hit is not None:
-        return hit
-
-    if not is_control:
-        hit = try_launch_x11_terminal(own_tty)
-        if hit is not None:
-            return hit
-
-    for idx in range(1, 7):
-        t_path = f"/dev/tty{idx}"
-        if pathlib.Path(t_path).is_char_device():
-            hit = try_open_shell_tty(t_path, own_tty, require_no_sshd=False)
-            if hit is not None:
-                return hit
-    return None
-
-
-def tiocsti_send(fd: int, text: str, char_delay: float = 0.0005) -> None:
-    for b in text.encode("utf-8"):
-        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
-        if char_delay > 0:
-            time.sleep(char_delay)
-
-
-def is_shell_idle(fd: int, shell_pid: int) -> bool:
-    try:
-        shell_pgid = os.getpgid(shell_pid)
-        fg = os.tcgetpgrp(fd)
-    except OSError:
-        return True
-    if fg != shell_pgid:
-        return False
-    cf = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
-    if cf.is_file():
+def write_fd_all(fd: int, data: bytes) -> bool:
+    view = memoryview(data)
+    off = 0
+    tries = 0
+    while off < len(view):
         try:
-            kids = cf.read_text().split()
-            if kids:
-                for k in kids:
-                    try:
-                        kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
-                        if kc in ("less", "more", "pager"):
-                            tiocsti_send(fd, "q", 0.0)
-                    except OSError:
-                        pass
+            n = os.write(fd, view[off : off + 2048])
+            off += max(n, 1)
+            tries = 0
+        except BlockingIOError:
+            tries += 1
+            if tries > 100:
                 return False
+            time.sleep(0.01)
         except OSError:
-            pass
-    wf = pathlib.Path(f"/proc/{shell_pid}/wchan")
-    if wf.is_file():
-        try:
-            if "wait" in wf.read_text().strip():
-                return False
-        except OSError:
-            pass
+            return False
     return True
 
 
-def wait_shell_idle(fd: int, shell_pid: int, timeout: float) -> None:
-    deadline = time.time() + timeout
-    streak = 0
-    while time.time() < deadline:
-        if not pathlib.Path(f"/proc/{shell_pid}").exists():
-            return
-        if is_shell_idle(fd, shell_pid):
-            streak += 1
-            if streak >= 3:
-                return
-        else:
-            streak = 0
-        time.sleep(0.04)
+def broadcast_bytes(fds: list[int], log_fp, data: bytes) -> None:
+    if not data:
+        return
+    if log_fp is not None:
+        try:
+            log_fp.write(data)
+            log_fp.flush()
+        except OSError:
+            pass
+    dead: list[int] = []
+    for fd in fds:
+        if not write_fd_all(fd, data):
+            dead.append(fd)
+    for fd in dead:
+        fds.remove(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def type_line_visibly(fds: list[int], log_fp, text: str, is_continuation: bool) -> None:
+    if not fds:
+        if log_fp is not None:
+            prefix = b"> " if is_continuation else b""
+            log_fp.write(prefix + text.encode("utf-8") + b"\n")
+            log_fp.flush()
+        return
+
+    if is_continuation:
+        broadcast_bytes(fds, log_fp, b"> ")
+        chunk_sz = 4
+        delay = 0.005
+    else:
+        chunk_sz = 3 if len(text) > 90 else 2
+        delay = 0.009 if len(text) > 90 else 0.011
+
+    idx = 0
+    n = len(text)
+    while idx < n:
+        piece = text[idx : idx + chunk_sz].encode("utf-8")
+        broadcast_bytes(fds, log_fp, piece)
+        idx += chunk_sz
+        if delay > 0:
+            time.sleep(delay)
+    if not is_continuation:
+        time.sleep(0.05)
+    broadcast_bytes(fds, log_fp, b"\n")
+
+
+def get_tty_winsize(fds: list[int]) -> tuple[int, int]:
+    for fd in fds:
+        try:
+            raw = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+            rows, cols, _xp, _yp = struct.unpack("HHHH", raw)
+            if rows >= 10 and cols >= 40:
+                return rows, cols
+        except OSError:
+            pass
+    return 24, 80
+
+
+def current_prompt_bytes() -> bytes:
+    short_hn = socket.gethostname().split(".")[0] or "debian"
+    return f"root@{short_hn}:~# ".encode()
+
+
+def exec_stmt_in_pty(stmt: str, rows: int, cols: int, fds: list[int], log_fp) -> tuple[int, str]:
+    s_clean = stmt.strip()
+    if s_clean in ("exec bash", "history -a && exec bash"):
+        time.sleep(0.08)
+        return 0, ""
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+    os.set_blocking(master_fd, False)
+
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    env["PAGER"] = "cat"
+    env["SYSTEMD_PAGER"] = "cat"
+    env["VTYSH_PAGER"] = "cat"
+    env["TERM"] = "xterm-256color"
+    env["HOME"] = "/root"
+    env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+    proc = subprocess.Popen(
+        ["bash", "-c", stmt],
+        stdin=subprocess.DEVNULL,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd="/root",
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    tail_chunks: list[bytes] = []
+    tail_len = 0
+    last_ended_nl = True
+    saw_output = False
+    deadline = time.time() + stmt_timeout
+
+    try:
+        while True:
+            if time.time() > deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.kill()
+                return 124, "Statement timed out"
+
+            rlist, _, _ = select.select([master_fd], [], [], 0.05)
+            if rlist:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if chunk:
+                    saw_output = True
+                    last_ended_nl = chunk.endswith(b"\n")
+                    broadcast_bytes(fds, log_fp, chunk)
+                    tail_chunks.append(chunk)
+                    tail_len += len(chunk)
+                    while tail_len > 6144 and len(tail_chunks) > 1:
+                        removed = tail_chunks.pop(0)
+                        tail_len -= len(removed)
+                    continue
+
+            if proc.poll() is not None:
+                for _ in range(4):
+                    rl2, _, _ = select.select([master_fd], [], [], 0.02)
+                    if not rl2:
+                        break
+                    try:
+                        chunk2 = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk2:
+                        break
+                    saw_output = True
+                    last_ended_nl = chunk2.endswith(b"\n")
+                    broadcast_bytes(fds, log_fp, chunk2)
+                    tail_chunks.append(chunk2)
+                break
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    if saw_output and not last_ended_nl:
+        broadcast_bytes(fds, log_fp, b"\n")
+
+    rc = proc.wait()
+    tail_txt = b"".join(tail_chunks).decode("utf-8", errors="replace")
+    return rc, tail_txt
 
 
 def append_history(stmts: list[str]) -> None:
@@ -778,92 +886,134 @@ def append_history(stmts: list[str]) -> None:
         pass
 
 
-def run_fallback(stmts: list[str]) -> None:
-    env = os.environ.copy()
-    env["DEBIAN_FRONTEND"] = "noninteractive"
-    env["PAGER"] = "cat"
-    env["SYSTEMD_PAGER"] = "cat"
-    for stmt in stmts:
-        s = stmt.strip()
-        if s in ("exec bash", "history -a && exec bash"):
-            continue
-        res = subprocess.run(["bash", "-e", "-c", stmt], check=False, env=env, cwd="/root")
-        if res.returncode != 0:
-            sys.exit(res.returncode)
-    append_history(stmts)
-
-
 statements = split_statements(script_text)
+
+target_fds: list[int] = []
+opened_owned: list[int] = []
+newly_launched_pts = False
+replayed_scrollback = False
+
+if is_control:
+    if not statements:
+        sys.exit(0)
+    if ctrl_tty and pathlib.Path(ctrl_tty).is_char_device():
+        try:
+            cfd = os.open(ctrl_tty, os.O_WRONLY | os.O_NOCTTY)
+            target_fds.append(cfd)
+            opened_owned.append(cfd)
+        except OSError:
+            pass
+    if not target_fds:
+        target_fds.append(sys.stdout.fileno())
+else:
+    if not statements and (PTS_SEEN_PATH.exists() or not SCROLLBACK_PATH.is_file()):
+        sys.exit(0)
+    own_tty = get_own_tty()
+    pts_targets, vt_targets = discover_local_shell_ttys(own_tty)
+    if not pts_targets:
+        pts_targets = try_launch_x11_terminal(own_tty)
+        if pts_targets:
+            newly_launched_pts = True
+
+    cand_paths: list[str] = []
+    for p in pts_targets + vt_targets:
+        if p not in cand_paths:
+            cand_paths.append(p)
+    if not cand_paths and statements and pathlib.Path("/dev/tty1").is_char_device():
+        cand_paths.append("/dev/tty1")
+
+    for tpath in cand_paths:
+        try:
+            tfd = os.open(tpath, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            os.set_blocking(tfd, True)
+            target_fds.append(tfd)
+            opened_owned.append(tfd)
+        except OSError:
+            pass
+
+    if pts_targets and SCROLLBACK_PATH.is_file() and not PTS_SEEN_PATH.exists():
+        try:
+            prev_bytes = SCROLLBACK_PATH.read_bytes()
+            if prev_bytes:
+                for fd in target_fds:
+                    write_fd_all(fd, b"\r\033[K" + prev_bytes)
+                replayed_scrollback = True
+        except OSError:
+            pass
+
+    if pts_targets:
+        try:
+            PTS_SEEN_PATH.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+
 if not statements:
+    if replayed_scrollback and target_fds:
+        p_end = current_prompt_bytes()
+        for fd in target_fds:
+            write_fd_all(fd, p_end)
+    for fd in opened_owned:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     sys.exit(0)
 
-target = find_target_tty()
-if target is None:
-    run_fallback(statements)
-    sys.exit(0)
-
-fd, _tty_path, shell_pid = target
-sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
-orig_tiocsti: str | None = None
+rows, cols = get_tty_winsize(target_fds)
 
 try:
-    if sysctl_path.is_file():
-        try:
-            orig_tiocsti = sysctl_path.read_text().strip()
-            if orig_tiocsti == "0":
-                sysctl_path.write_text("1\n")
-        except OSError:
-            orig_tiocsti = None
+    with contextlib.ExitStack() as stack:
+        log_fp = None
+        if not is_control:
+            with contextlib.suppress(OSError):
+                log_fp = stack.enter_context(SCROLLBACK_PATH.open("ab"))
 
-    wait_shell_idle(fd, shell_pid, timeout=10.0)
-    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
-    time.sleep(0.04)
+        if not is_control and target_fds:
+            for fd in target_fds:
+                write_fd_all(fd, b"\r\033[K")
 
-    for idx, stmt in enumerate(statements):
-        lines = stmt.splitlines()
-        try:
+        for stmt in statements:
+            prompt = current_prompt_bytes()
+            broadcast_bytes(target_fds, log_fp, prompt)
+
+            lines = stmt.splitlines()
             for l_idx, ln in enumerate(lines):
-                tiocsti_send(fd, ln + "\n", char_delay=0.0005)
-                if l_idx + 1 < len(lines):
-                    time.sleep(0.025)
-        except OSError:
-            run_fallback(statements[idx:])
-            break
+                type_line_visibly(target_fds, log_fp, ln, is_continuation=(l_idx > 0))
 
-        if "exec bash" in stmt:
-            time.sleep(0.45)
-            wait_shell_idle(fd, shell_pid, timeout=10.0)
-        else:
-            time.sleep(0.10)
-            wait_shell_idle(fd, shell_pid, timeout=stmt_timeout)
-            time.sleep(0.05)
+            rc, tail_out = exec_stmt_in_pty(stmt, rows, cols, target_fds, log_fp)
+            if rc != 0 and not allow_fail:
+                sys.stderr.write(f"[TTY ERR] Command exited with {rc}: {lines[0]}\n{tail_out}\n")
+                sys.exit(rc)
+            time.sleep(0.06)
 
-    append_history(statements)
+        if not is_control and target_fds:
+            prompt_end = current_prompt_bytes()
+            for fd in target_fds:
+                write_fd_all(fd, prompt_end)
+
+        append_history(statements)
 finally:
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-    if orig_tiocsti == "0" and sysctl_path.is_file():
+    for fd in opened_owned:
         try:
-            sysctl_path.write_text("0\n")
+            os.close(fd)
         except OSError:
             pass
 PYTHON
 }
 
 # Renders __TOKEN__=value replacements on stdin and executes the resulting manual
-# commands live inside the target VM's open VNC/GUI terminal (or via fallback bash
-# when no interactive local root shell is open or --fast-silent is set).
+# commands with live character-by-character auto-typing inside the target VM's
+# open GUI/VNC terminal via a real Linux PTY (compatible with Debian 13 kernel 6.12).
 #
 # Usage:
-#   tty_run_node [--detached <tag> <reconnect_sec>] [--timeout <stmt_sec>] <node> ["__K__=V" ...] <<'EOF'
+#   tty_run_node [--detached <tag> <reconnect_sec>] [--timeout <stmt_sec>] [--allow-fail] <node> ["__K__=V" ...] <<'EOF'
 #   ...
 #   EOF
 tty_run_node() {
     local detached_tag=""
     local reconnect_sec=90
     local stmt_timeout=600
+    local allow_fail="0"
 
     while (($# > 0)); do
         case "$1" in
@@ -875,6 +1025,10 @@ tty_run_node() {
             --timeout)
                 stmt_timeout="$2"
                 shift 2
+                ;;
+            --allow-fail)
+                allow_fail="1"
+                shift
                 ;;
             *)
                 break
@@ -922,7 +1076,8 @@ tty_run_node() {
             "SCRIPT_B64=${script_b64}" \
             "STMT_TIMEOUT=${stmt_timeout}" \
             "IS_CONTROL=${is_control}" \
-            "SKIP_TTY=${ctrl_tty}" <<'EOF'
+            "CTRL_TTY=${ctrl_tty}" \
+            "ALLOW_FAIL=${allow_fail}" <<'EOF'
 if ! command -v python3 >/dev/null 2>&1; then
     sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
@@ -941,7 +1096,8 @@ EOF
         "TAG=${detached_tag}" \
         "WORKER_PY=${worker_py}" \
         "SCRIPT_B64=${script_b64}" \
-        "STMT_TIMEOUT=${stmt_timeout}" <<'EOF'
+        "STMT_TIMEOUT=${stmt_timeout}" \
+        "ALLOW_FAIL=${allow_fail}" <<'EOF'
 if ! command -v python3 >/dev/null 2>&1; then
     sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || true
@@ -962,7 +1118,8 @@ set -Eeuo pipefail
 export SCRIPT_B64='${SCRIPT_B64}'
 export STMT_TIMEOUT='${STMT_TIMEOUT}'
 export IS_CONTROL='0'
-export SKIP_TTY=''
+export CTRL_TTY=''
+export ALLOW_FAIL='${ALLOW_FAIL}'
 on_exit() {
     local rc=\$?
     if ((rc == 0)); then
