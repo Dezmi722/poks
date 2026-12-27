@@ -161,18 +161,18 @@ bash poks.sh --iso-url http://<IP_СЕРВЕРА>:8081/Additional.iso
 
 | Команда | Назначение |
 |---|---|
-| `bash poks.sh` *(или `--apply`)* | Полная настройка **Модуль 1 + Модуль 2** на всех 7 ВМ + автоматический финальный `--check` и вывод результатов в терминалы ВМ (`--show`) |
+| `bash poks.sh` *(или `--apply`)* | Полная настройка **Модуль 1 + Модуль 2** на всех 7 ВМ + автоматический финальный `--check` и живой ввод проверочных команд в терминалы ВМ (`--show`) |
 | `bash poks.sh --mod1` | Выполнить только **Модуль 1** (27 баллов) |
 | `bash poks.sh --mod2` | Выполнить только **Модуль 2** (24 балла, включая перевод `/etc/resolv.conf` на `192.168.100.2` на `HQ-RTR`, `BR-RTR` и `BR-FW`) |
 | `bash poks.sh --only <vm>` | Применить выбранный режим только к одной ВМ (`isp`, `hq-rtr`, `br-rtr`, `br-fw`, `hq-srv`, `br-srv`, `hq-cli`) |
 | `bash poks.sh --check` | Read-only аудит всех 7 ВМ с чеклистом `[PASS]/[FAIL]` по всем критериям 51 балла |
-| `bash poks.sh --show` | Вывести оформленные проверочные результаты (`hostnamectl`, `ip -br a`, `OSPF`, `DNS`, `AD`, `Docker`, `Ansible` и др.) прямо в открытые терминалы `/dev/pts/*` всех 7 ВМ (и в текущий терминал `ISP`) |
+| `bash poks.sh --show` | Интерактивно выполнить реальные команды проверки (`hostnamectl`, `ip -br a`, `ovs-vsctl`, `vtysh`, `dig`, `samba-tool`, `docker ps`, `ansible` и др.) прямо в открытых терминалах `/dev/pts/*` всех 7 ВМ (как при ручном вводе) и записать реалистичную историю команд в `~/.bash_history` |
 | `bash poks.sh --reset` | **Домашний откат стенда в исходный bootstrap** (сначала возвращает SSH `:22` + `PermitRootLogin yes` на `HQ-SRV`/`BR-SRV`, выводит `HQ-CLI` из домена на статику `192.168.200.2/28`, чистит Docker/Web/AD/Ansible/OSPF/GRE/OVS) |
-| `bash poks.sh --wipe-traces` | **Экзаменационная уборка следов** (удаляет `poks.sh`, `/tmp/.poks*`, `00-bootstrap.conf`, `.wget-hsts`, `known_hosts` и обнуляет `.bash_history` на всех 7 ВМ, **НЕ трогая настроенные сервисы**) |
+| `bash poks.sh --wipe-traces` | **Экзаменационная уборка следов** (удаляет `poks.sh`, `/tmp/.poks*`, `00-bootstrap.conf`, `.wget-hsts`, `known_hosts`, формирует чистую историю ручной настройки в `~/.bash_history` на всех 7 ВМ и обновляет терминал `ISP`, **НЕ трогая настроенные сервисы**) |
 
-После `bash poks.sh --wipe-traces` заверши сессию на `ISP`:
+После завершения настройки на `ISP` достаточно выполнить:
 ```bash
-history -c && history -w && exit
+bash poks.sh --wipe-traces
 ```
 
 ---

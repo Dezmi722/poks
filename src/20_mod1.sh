@@ -20,7 +20,7 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" \
-    nftables openssh-server sshpass curl wget dnsutils
+    nftables openssh-server sshpass curl wget dnsutils python3
 
 if command -v nmcli >/dev/null 2>&1; then
     nmcli dev set ens4 managed no 2>/dev/null || true
@@ -142,7 +142,7 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" \
-    openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl
+    openvswitch-switch frr isc-dhcp-server nftables sudo openssh-server dnsutils curl python3
 
 # User net_admin (NOPASSWD sudo)
 if ! id -u net_admin >/dev/null 2>&1; then
@@ -375,7 +375,7 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" \
-    frr nftables sudo openssh-server dnsutils curl
+    frr nftables sudo openssh-server dnsutils curl python3
 
 if ! id -u net_admin >/dev/null 2>&1; then
     useradd -m -s /bin/bash net_admin

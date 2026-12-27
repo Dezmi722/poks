@@ -79,6 +79,7 @@ ensure_control_deps() {
     command -v wget    >/dev/null 2>&1 || missing+=(wget)
     command -v curl    >/dev/null 2>&1 || missing+=(curl)
     command -v dig     >/dev/null 2>&1 || missing+=(dnsutils)
+    command -v python3 >/dev/null 2>&1 || missing+=(python3)
 
     if ((${#missing[@]} > 0)); then
         log_info "Установка управляющих утилит на ${CONTROL_NODE}: ${missing[*]}"
