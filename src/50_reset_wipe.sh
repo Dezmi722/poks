@@ -31,6 +31,7 @@ run_lab_reset() {
             ssh_run_root "$srv" <<'EOF'
 rm -f /etc/ssh/sshd_config.d/99-exam.conf /etc/ssh_banner
 printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+systemctl enable ssh.service >/dev/null 2>&1 || true
 sshd -t
 systemctl restart ssh
 EOF
@@ -254,16 +255,205 @@ EOF
     log_ok "Откат --reset завершён: все 7 ВМ возвращены в чистый bootstrap (готовы к новому прогону poks.sh)"
 }
 
+emit_remote_terminal_finalize_py() {
+    cat <<'PYTHON'
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import time
+
+SCROLLBACK_PATH = pathlib.Path("/tmp/.poks_scrollback")
+
+
+def proc_uid(pid: int) -> int:
+    try:
+        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("Uid:"):
+                return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return -1
+
+
+def has_sshd_ancestor(pid: int) -> bool:
+    cur = pid
+    for _ in range(24):
+        if cur <= 1:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+            if comm == "sshd":
+                return True
+            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
+            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return False
+
+
+def list_local_pts() -> dict[str, list[int]]:
+    res: dict[str, list[int]] = {}
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(pid) != 0:
+                continue
+            fd0 = os.readlink(str(pdir / "fd" / "0"))
+        except OSError:
+            continue
+        if fd0.startswith("/dev/pts/"):
+            suf = fd0.rsplit("/", 1)[-1]
+            if suf.isdigit() and not has_sshd_ancestor(pid):
+                res.setdefault(fd0, []).append(pid)
+    return res
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    off = 0
+    tries = 0
+    while off < len(view):
+        try:
+            n = os.write(fd, view[off : off + 2048])
+            off += max(n, 1)
+            tries = 0
+        except BlockingIOError:
+            tries += 1
+            if tries > 100:
+                return
+            time.sleep(0.01)
+        except OSError:
+            return
+
+
+if SCROLLBACK_PATH.is_file():
+    term_bin = None
+    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            term_bin = found
+            break
+
+    desk_env: dict[str, str] | None = None
+    if term_bin:
+        for pdir in pathlib.Path("/proc").iterdir():
+            if not pdir.name.isdigit():
+                continue
+            pid = int(pdir.name)
+            try:
+                comm = (pdir / "comm").read_text().strip()
+            except OSError:
+                continue
+            if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+                try:
+                    raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                    parsed: dict[str, str] = {}
+                    for item in raw_env:
+                        if b"=" in item:
+                            k, v = item.split(b"=", 1)
+                            parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                    if parsed.get("DISPLAY"):
+                        desk_env = parsed
+                        break
+                except OSError:
+                    continue
+
+    if term_bin and desk_env:
+        old_pts = list_local_pts()
+        launch_env = os.environ.copy()
+        launch_env["DISPLAY"] = desk_env["DISPLAY"]
+        if "XAUTHORITY" in desk_env:
+            launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
+        if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
+            launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
+        launch_env["HOME"] = "/root"
+        try:
+            subprocess.Popen(
+                [term_bin],
+                env=launch_env,
+                cwd="/root",
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            new_pts = ""
+            deadline = time.time() + 4.5
+            while time.time() < deadline:
+                time.sleep(0.15)
+                now_pts = list_local_pts()
+                for pth in sorted(now_pts, key=lambda s: int(s.rsplit("/", 1)[-1])):
+                    if pth not in old_pts:
+                        new_pts = pth
+                        break
+                if new_pts:
+                    break
+            if new_pts:
+                time.sleep(0.30)
+                for pids in old_pts.values():
+                    for opid in pids:
+                        if opid > 1:
+                            try:
+                                os.kill(opid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                scroll_bytes = SCROLLBACK_PATH.read_bytes()
+                short_hn = socket.gethostname().split(".")[0] or "debian"
+                tfd = os.open(new_pts, os.O_WRONLY | os.O_NOCTTY)
+                try:
+                    write_all(tfd, b"\r\033[K" + scroll_bytes + f"root@{short_hn}:~# ".encode())
+                finally:
+                    os.close(tfd)
+        except OSError:
+            pass
+PYTHON
+}
+
 run_wipe_traces() {
-    # Clean temporary traces on all 6 remote VMs WITHOUT clearing their terminal scrollback
+    local finalize_py
+    finalize_py="$(emit_remote_terminal_finalize_py)"
+
+    # Finalize clean history & fresh X11 terminal windows on all 6 remote VMs, then remove all traces
     local node setup_hist def_cmds full_ctrl_cmds
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            tty_run_node --allow-fail --timeout 30 "$node" <<<"" || true
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
-            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
+            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF'
+if [[ -s /root/.bash_history ]]; then
+    sed -i '/poks/Id; /clck\.ru/Id; /00-bootstrap\.conf/Id' /root/.bash_history 2>/dev/null || true
+fi
+if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
+    {
+        printf '%s\n' "$SETUP_HIST"
+        printf '%s\n' "$CMDS_NL"
+    } >/root/.bash_history
+fi
+chmod 600 /root/.bash_history
+
+for u in net_admin sshuser; do
+    if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
+        cat >"/home/${u}/.bash_history" <<'UHIST'
+ip -br a
+ip r
+sudo -l
+UHIST
+        chown "${u}:${u}" "/home/${u}/.bash_history"
+        chmod 600 "/home/${u}/.bash_history"
+    fi
+done
+
+if command -v python3 >/dev/null 2>&1; then
+    python3 -c "$FINALIZE_PY" 2>/dev/null || true
+fi
+
 rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
        /root/poks.sh /root/Additional_web /root/Additional_docker \
        /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
@@ -295,29 +485,6 @@ if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
 fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
-
-if [[ -s /root/.bash_history ]]; then
-    sed -i '/poks/Id; /clck\.ru/Id' /root/.bash_history 2>/dev/null || true
-fi
-if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
-    {
-        printf '%s\n' "$SETUP_HIST"
-        printf '%s\n' "$CMDS_NL"
-    } >/root/.bash_history
-fi
-chmod 600 /root/.bash_history
-
-for u in net_admin sshuser; do
-    if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
-        cat >"/home/${u}/.bash_history" <<'UHIST'
-ip -br a
-ip r
-sudo -l
-UHIST
-        chown "${u}:${u}" "/home/${u}/.bash_history"
-        chmod 600 "/home/${u}/.bash_history"
-    fi
-done
 EOF
         fi
     done
@@ -362,5 +529,5 @@ EOF
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" || true
+    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" "$PPID" || true
 }

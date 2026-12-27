@@ -52,6 +52,7 @@ BOOTSTRAP_PASS="${POKS_ROOT_PASS:-$DEFAULT_BOOTSTRAP_PASS}"
 CONTROL_NODE="${POKS_FROM:-auto}"
 SKIP_BROWSER=0
 LIVE_TTY=1
+AUTO_WIPE=1
 
 # --- Ephemeral Runtime Workspace on Control Node ------------------------------
 POKS_TMP=""
@@ -101,7 +102,8 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
 
 Режимы запуска:
   (без флагов) / --apply   Полная живая настройка Модуля 1 + Модуля 2 с автонабором
-                           команд прямо в терминалах всех 7 ВМ + финальный self-check
+                           команд в терминалах всех 7 ВМ, финальным self-check и
+                           автоматической полной зачисткой всех следов запуска
   --mod1                   Выполнить только Модуль 1 (27 баллов, живой ввод в терминалы)
   --mod2                   Выполнить только Модуль 2 (24 балла, живой ввод в терминалы)
   --only <node>            Применить выбранный режим только к одной ВМ
@@ -111,8 +113,8 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
                            всех 7 ВМ (без очистки истории прокрутки настройки)
   --reset                  Безопасный откат лабы в исходное bootstrap-состояние
                            (для повторных прогонов дома в PNETLab)
-  --wipe-traces            Экзаменационная уборка следов (удаляет poks.sh и временные
-                           файлы, сохраняя прокрутку настройки М1–М2 во всех терминалах)
+  --wipe-traces            Отдельная уборка всех следов запуска и обновление окон
+                           терминалов (в стандартном режиме вызывается автоматически)
 
 Параметры:
   --iso-url <URL>          URL образа Additional.iso
@@ -122,6 +124,7 @@ POKS Orchestrator v${POKS_VERSION} (МДК 02.02 — Модуль 1 + Модул
   --from <node>            Явно указать ВМ запуска (по умолчанию: auto, реком. isp)
   --skip-browser           Пропустить скачивание Яндекс Браузера (для быстрых тестов)
   --fast-silent            Тихий фоновый режим по SSH без живого автонабора в TTY
+  --keep-traces            Не удалять poks.sh и лог этапов на ISP после завершения
   -h, --help               Показать эту справку
 EOF
 }
@@ -211,6 +214,10 @@ parse_cli_args() {
                 ;;
             --fast-silent)
                 LIVE_TTY=0
+                shift
+                ;;
+            --keep-traces)
+                AUTO_WIPE=0
                 shift
                 ;;
             -h|--help)
@@ -312,11 +319,11 @@ ensure_control_deps() {
     if ((${#missing[@]} > 0)); then
         log_info "Установка управляющих утилит на ${CONTROL_NODE}: ${missing[*]}"
         sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
-        apt-get update -qq
+        apt-get update -qq >/dev/null 2>&1
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
-            "${missing[@]}"
+            "${missing[@]}" >/dev/null 2>&1
     fi
 }
 
@@ -445,7 +452,11 @@ ssh_try_cred() {
     if [[ -n "$proxy_wrapper" ]]; then
         opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
     fi
-    SSHPASS="$pass" setsid -w sshpass -e ssh -n "${opts[@]}" -p "$port" "${user}@${ip}" "true" </dev/null >/dev/null 2>&1
+    local probe_cmd="true"
+    if [[ "$user" != "root" ]]; then
+        probe_cmd="sudo -n true"
+    fi
+    SSHPASS="$pass" setsid -w sshpass -e ssh -n "${opts[@]}" -p "$port" "${user}@${ip}" "$probe_cmd" </dev/null >/dev/null 2>&1
 }
 
 resolve_node_auth() {
@@ -476,8 +487,8 @@ resolve_node_auth() {
         hq-srv|br-srv)
             candidates=(
                 "${SSH_HARDENED_PORT}|sshuser|${EXAM_PASS}"
-                "22|sshuser|${EXAM_PASS}"
                 "22|root|${BOOTSTRAP_PASS}"
+                "22|sshuser|${EXAM_PASS}"
                 "22|root|${EXAM_PASS}"
             )
             ;;
@@ -1122,15 +1133,6 @@ replayed_scrollback = False
 if is_control:
     if not statements:
         sys.exit(0)
-    if ctrl_tty and pathlib.Path(ctrl_tty).is_char_device():
-        try:
-            cfd = os.open(ctrl_tty, os.O_WRONLY | os.O_NOCTTY)
-            target_fds.append(cfd)
-            opened_owned.append(cfd)
-        except OSError:
-            pass
-    if not target_fds:
-        target_fds.append(sys.stdout.fileno())
 else:
     if not statements and (PTS_SEEN_PATH.exists() or not SCROLLBACK_PATH.is_file()):
         sys.exit(0)
@@ -3536,6 +3538,7 @@ import pathlib
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -3544,8 +3547,9 @@ import sys
 import termios
 import time
 
-time.sleep(0.50)
-tty_path = os.environ.get("TARGET_TTY", "")
+time.sleep(0.40)
+old_tty_path = os.environ.get("TARGET_TTY", "")
+old_shell_pid = int(os.environ.get("OLD_SHELL_PID", "0") or "0")
 raw_b64 = os.environ.get("SCRIPT_B64", "")
 script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
 script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
@@ -3600,24 +3604,134 @@ def write_hist() -> None:
         pass
 
 
-def has_chained_poks_on_tty(tpath: str) -> bool:
-    own_pid = os.getpid()
+def proc_uid(pid: int) -> int:
+    try:
+        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("Uid:"):
+                return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return -1
+
+
+def has_sshd_ancestor(pid: int) -> bool:
+    cur = pid
+    for _ in range(24):
+        if cur <= 1:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+            if comm == "sshd":
+                return True
+            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
+            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return False
+
+
+def list_local_pts_shells() -> dict[str, list[int]]:
+    res: dict[str, list[int]] = {}
     for pdir in pathlib.Path("/proc").iterdir():
         if not pdir.name.isdigit():
             continue
         pid = int(pdir.name)
-        if pid == own_pid:
-            continue
         try:
-            fd1 = os.readlink(str(pdir / "fd" / "1"))
-            if fd1 != tpath:
+            comm = (pdir / "comm").read_text().strip()
+            if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(pid) != 0:
                 continue
-            cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
-            if "poks.sh" in cmdline:
-                return True
+            fd0 = os.readlink(str(pdir / "fd" / "0"))
         except OSError:
             continue
-    return False
+        if fd0.startswith("/dev/pts/"):
+            suf = fd0.rsplit("/", 1)[-1]
+            if suf.isdigit() and not has_sshd_ancestor(pid):
+                res.setdefault(fd0, []).append(pid)
+    return res
+
+
+def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
+    term_bin = None
+    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            term_bin = found
+            break
+    if not term_bin:
+        return ""
+
+    desk_env: dict[str, str] | None = None
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+            try:
+                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                parsed: dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if parsed.get("DISPLAY"):
+                    desk_env = parsed
+                    break
+            except OSError:
+                continue
+    if not desk_env:
+        return ""
+
+    launch_env = os.environ.copy()
+    launch_env["DISPLAY"] = desk_env["DISPLAY"]
+    if "XAUTHORITY" in desk_env:
+        launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
+    if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
+        launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
+    launch_env["HOME"] = "/root"
+
+    try:
+        subprocess.Popen(
+            [term_bin],
+            env=launch_env,
+            cwd="/root",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return ""
+
+    deadline = time.time() + 4.5
+    while time.time() < deadline:
+        time.sleep(0.15)
+        now_pts = list_local_pts_shells()
+        for pts_path in sorted(now_pts, key=lambda s: int(s.rsplit("/", 1)[-1])):
+            if pts_path not in existing_pts:
+                time.sleep(0.30)
+                return pts_path
+    return ""
+
+
+def kill_old_shell_without_history_flush(spid: int, old_tpath: str, old_pts_map: dict[str, list[int]]) -> None:
+    targets: set[int] = set()
+    if spid > 1:
+        targets.add(spid)
+    if old_tpath and old_tpath in old_pts_map:
+        for p in old_pts_map[old_tpath]:
+            if p > 1:
+                targets.add(p)
+    for pid in targets:
+        try:
+            comm = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm in ("bash", "sh", "zsh", "dash") and proc_uid(pid) == 0:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def write_all(fd: int, data: bytes) -> bool:
@@ -3744,12 +3858,23 @@ def exec_in_pty(fd: int, stmt: str, rows: int, cols: int) -> None:
 
 
 write_hist()
-if not tty_path or has_chained_poks_on_tty(tty_path):
+
+before_pts = list_local_pts_shells()
+target_tty = try_spawn_fresh_x11_terminal(set(before_pts.keys()))
+swapped_x11 = False
+if target_tty:
+    swapped_x11 = True
+    kill_old_shell_without_history_flush(old_shell_pid, old_tty_path, before_pts)
+    write_hist()
+else:
+    target_tty = old_tty_path
+
+if not target_tty:
     sys.exit(0)
 
 fd = -1
 try:
-    fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY)
+    fd = os.open(target_tty, os.O_WRONLY | os.O_NOCTTY)
     rows, cols = 24, 80
     try:
         raw_ws = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
@@ -3759,7 +3884,11 @@ try:
     except OSError:
         pass
 
-    write_all(fd, b"\033[3J\033[H\033[2J")
+    if swapped_x11:
+        write_all(fd, b"\r\033[K")
+    else:
+        write_all(fd, b"\033[3J\033[H\033[2J")
+
     for stmt in statements:
         short_hn = socket.gethostname().split(".")[0] or "isp"
         write_all(fd, f"root@{short_hn}:~# ".encode())
@@ -3783,13 +3912,14 @@ finally:
 PYTHON
 }
 
-# Spawns a post-exit detached worker that refreshes the active control terminal
-# (/dev/tty1..6 or /dev/pts/*), clears orchestrator logs, reloads bash so PS1
-# shows the real hostname (root@isp:~#), and live-types the control node's full
-# Module 1 + Module 2 setup + verification commands so scrolling up shows all work.
+# Spawns a post-exit session-detached worker that replaces the old launch terminal
+# window (SIGKILLing the old shell so wget/poks.sh never flushes to .bash_history),
+# opens a clean root@isp:~# terminal with M1+M2 history loaded, and visibly
+# auto-types the control node's full Module 1 + Module 2 + verification commands.
 schedule_local_tty_refresh() {
     local ctrl_tty="$1"
     local full_script="$2"
+    local old_shell_pid="${3:-$PPID}"
 
     if [[ "${LIVE_TTY:-1}" == "0" ]]; then
         return 0
@@ -3800,46 +3930,28 @@ schedule_local_tty_refresh() {
         script_b64="$(printf '%s\n' "$full_script" | base64 -w0)"
         refresh_py="$(emit_local_refresh_py)"
         cleanup_runtime_tmp
-        SCRIPT_B64="$script_b64" TARGET_TTY="$ctrl_tty" nohup python3 -c "$refresh_py" >/dev/null 2>&1 </dev/null &
+        SCRIPT_B64="$script_b64" TARGET_TTY="$ctrl_tty" OLD_SHELL_PID="$old_shell_pid" \
+            setsid python3 -c "$refresh_py" >/dev/null 2>&1 </dev/null &
         return 0
     fi
 
-    printf '%s\n' "$full_script" >>/root/.bash_history
+    printf '%s\n' "$full_script" >/root/.bash_history
     chmod 600 /root/.bash_history
     return 1
 }
 
-# Appends live verification commands at the bottom of open terminals across all
-# remote VMs (preserving full Module 1 + Module 2 setup scrollback above them!),
-# and refreshes the control node's terminal with its full M1 + M2 + verification log.
-show_defense_outputs() {
+show_remote_defense_outputs() {
     if [[ "${LIVE_TTY:-1}" == "0" ]]; then
         return 0
     fi
-    if [[ "$ACTION_MODE" == "apply" ]]; then
-        sleep 3
-    fi
-
-    local ctrl_tty=""
-    ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-
-    local -a ordered_nodes=()
-    local cand
-    for cand in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
-        [[ "$cand" == "$CONTROL_NODE" ]] && continue
-        ordered_nodes+=("$cand")
-    done
-    ordered_nodes+=("$CONTROL_NODE")
-
-    local node def_cmds full_ctrl_cmds
-    for node in "${ordered_nodes[@]}"; do
+    local node def_cmds
+    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
+        [[ "$node" == "$CONTROL_NODE" ]] && continue
         should_run_node "$node" || continue
-
-        if [[ "$node" != "$CONTROL_NODE" ]]; then
-            resolve_node_auth "$node" || continue
-            def_cmds="$(node_defense_cmds "$node")"
-            tty_run_node --allow-fail --timeout 60 "$node" <<<"$def_cmds" || true
-            ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
+        resolve_node_auth "$node" || continue
+        def_cmds="$(node_defense_cmds "$node")"
+        tty_run_node --allow-fail --timeout 60 "$node" <<<"$def_cmds" || true
+        ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
         cat >"/home/${u}/.bash_history" <<'UHIST'
@@ -3852,19 +3964,33 @@ UHIST
     fi
 done
 EOF
-        else
-            full_ctrl_cmds="$(control_node_live_replay_cmds "$node")"
-            if ! schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds"; then
-                ssh_run_root "$node" "CMDS_NL=${full_ctrl_cmds}" <<'EOF' || true
+    done
+}
+
+# Appends live verification commands at the bottom of open terminals across all
+# remote VMs (preserving full Module 1 + Module 2 setup scrollback above them!),
+# and refreshes the control node's terminal with its full M1 + M2 + verification log.
+show_defense_outputs() {
+    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+        return 0
+    fi
+
+    show_remote_defense_outputs
+
+    if should_run_node "$CONTROL_NODE"; then
+        local ctrl_tty="" full_ctrl_cmds
+        ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+        full_ctrl_cmds="$(control_node_live_replay_cmds "$CONTROL_NODE")"
+        if ! schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" "$PPID"; then
+            ssh_run_root "$CONTROL_NODE" "CMDS_NL=${full_ctrl_cmds}" <<'EOF' || true
 hn="$(hostname -s 2>/dev/null || echo isp)"
 while IFS= read -r c; do
     [[ -z "$c" ]] && continue
     printf 'root@%s:~# %s\n' "$hn" "$c"
 done <<<"$CMDS_NL"
 EOF
-            fi
         fi
-    done
+    fi
 }
 
 # --- [MODULE: 50_reset_wipe.sh] ---
@@ -3900,6 +4026,7 @@ run_lab_reset() {
             ssh_run_root "$srv" <<'EOF'
 rm -f /etc/ssh/sshd_config.d/99-exam.conf /etc/ssh_banner
 printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+systemctl enable ssh.service >/dev/null 2>&1 || true
 sshd -t
 systemctl restart ssh
 EOF
@@ -4123,16 +4250,205 @@ EOF
     log_ok "Откат --reset завершён: все 7 ВМ возвращены в чистый bootstrap (готовы к новому прогону poks.sh)"
 }
 
+emit_remote_terminal_finalize_py() {
+    cat <<'PYTHON'
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import time
+
+SCROLLBACK_PATH = pathlib.Path("/tmp/.poks_scrollback")
+
+
+def proc_uid(pid: int) -> int:
+    try:
+        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("Uid:"):
+                return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return -1
+
+
+def has_sshd_ancestor(pid: int) -> bool:
+    cur = pid
+    for _ in range(24):
+        if cur <= 1:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+            if comm == "sshd":
+                return True
+            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
+            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return False
+
+
+def list_local_pts() -> dict[str, list[int]]:
+    res: dict[str, list[int]] = {}
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(pid) != 0:
+                continue
+            fd0 = os.readlink(str(pdir / "fd" / "0"))
+        except OSError:
+            continue
+        if fd0.startswith("/dev/pts/"):
+            suf = fd0.rsplit("/", 1)[-1]
+            if suf.isdigit() and not has_sshd_ancestor(pid):
+                res.setdefault(fd0, []).append(pid)
+    return res
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    off = 0
+    tries = 0
+    while off < len(view):
+        try:
+            n = os.write(fd, view[off : off + 2048])
+            off += max(n, 1)
+            tries = 0
+        except BlockingIOError:
+            tries += 1
+            if tries > 100:
+                return
+            time.sleep(0.01)
+        except OSError:
+            return
+
+
+if SCROLLBACK_PATH.is_file():
+    term_bin = None
+    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            term_bin = found
+            break
+
+    desk_env: dict[str, str] | None = None
+    if term_bin:
+        for pdir in pathlib.Path("/proc").iterdir():
+            if not pdir.name.isdigit():
+                continue
+            pid = int(pdir.name)
+            try:
+                comm = (pdir / "comm").read_text().strip()
+            except OSError:
+                continue
+            if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+                try:
+                    raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                    parsed: dict[str, str] = {}
+                    for item in raw_env:
+                        if b"=" in item:
+                            k, v = item.split(b"=", 1)
+                            parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                    if parsed.get("DISPLAY"):
+                        desk_env = parsed
+                        break
+                except OSError:
+                    continue
+
+    if term_bin and desk_env:
+        old_pts = list_local_pts()
+        launch_env = os.environ.copy()
+        launch_env["DISPLAY"] = desk_env["DISPLAY"]
+        if "XAUTHORITY" in desk_env:
+            launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
+        if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
+            launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
+        launch_env["HOME"] = "/root"
+        try:
+            subprocess.Popen(
+                [term_bin],
+                env=launch_env,
+                cwd="/root",
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            new_pts = ""
+            deadline = time.time() + 4.5
+            while time.time() < deadline:
+                time.sleep(0.15)
+                now_pts = list_local_pts()
+                for pth in sorted(now_pts, key=lambda s: int(s.rsplit("/", 1)[-1])):
+                    if pth not in old_pts:
+                        new_pts = pth
+                        break
+                if new_pts:
+                    break
+            if new_pts:
+                time.sleep(0.30)
+                for pids in old_pts.values():
+                    for opid in pids:
+                        if opid > 1:
+                            try:
+                                os.kill(opid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                scroll_bytes = SCROLLBACK_PATH.read_bytes()
+                short_hn = socket.gethostname().split(".")[0] or "debian"
+                tfd = os.open(new_pts, os.O_WRONLY | os.O_NOCTTY)
+                try:
+                    write_all(tfd, b"\r\033[K" + scroll_bytes + f"root@{short_hn}:~# ".encode())
+                finally:
+                    os.close(tfd)
+        except OSError:
+            pass
+PYTHON
+}
+
 run_wipe_traces() {
-    # Clean temporary traces on all 6 remote VMs WITHOUT clearing their terminal scrollback
+    local finalize_py
+    finalize_py="$(emit_remote_terminal_finalize_py)"
+
+    # Finalize clean history & fresh X11 terminal windows on all 6 remote VMs, then remove all traces
     local node setup_hist def_cmds full_ctrl_cmds
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         if resolve_node_auth "$node"; then
-            tty_run_node --allow-fail --timeout 30 "$node" <<<"" || true
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
-            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF'
+            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF'
+if [[ -s /root/.bash_history ]]; then
+    sed -i '/poks/Id; /clck\.ru/Id; /00-bootstrap\.conf/Id' /root/.bash_history 2>/dev/null || true
+fi
+if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
+    {
+        printf '%s\n' "$SETUP_HIST"
+        printf '%s\n' "$CMDS_NL"
+    } >/root/.bash_history
+fi
+chmod 600 /root/.bash_history
+
+for u in net_admin sshuser; do
+    if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
+        cat >"/home/${u}/.bash_history" <<'UHIST'
+ip -br a
+ip r
+sudo -l
+UHIST
+        chown "${u}:${u}" "/home/${u}/.bash_history"
+        chmod 600 "/home/${u}/.bash_history"
+    fi
+done
+
+if command -v python3 >/dev/null 2>&1; then
+    python3 -c "$FINALIZE_PY" 2>/dev/null || true
+fi
+
 rm -rf /tmp/.poks_* /tmp/poks* /var/tmp/poks* /var/log/poks* \
        /root/poks.sh /root/Additional_web /root/Additional_docker \
        /etc/chrony/chrony.conf.orig /etc/chrony/chrony.conf.poks.bak \
@@ -4164,29 +4480,6 @@ if [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
 fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
-
-if [[ -s /root/.bash_history ]]; then
-    sed -i '/poks/Id; /clck\.ru/Id' /root/.bash_history 2>/dev/null || true
-fi
-if [[ ! -s /root/.bash_history ]] || (( $(wc -l </root/.bash_history) < 12 )); then
-    {
-        printf '%s\n' "$SETUP_HIST"
-        printf '%s\n' "$CMDS_NL"
-    } >/root/.bash_history
-fi
-chmod 600 /root/.bash_history
-
-for u in net_admin sshuser; do
-    if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
-        cat >"/home/${u}/.bash_history" <<'UHIST'
-ip -br a
-ip r
-sudo -l
-UHIST
-        chown "${u}:${u}" "/home/${u}/.bash_history"
-        chmod 600 "/home/${u}/.bash_history"
-    fi
-done
 EOF
         fi
     done
@@ -4231,7 +4524,7 @@ EOF
 
     local ctrl_tty=""
     ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" || true
+    schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" "$PPID" || true
 }
 
 # --- [MODULE: 90_main.sh] ---
@@ -4251,7 +4544,13 @@ main() {
             run_module_2
             if [[ -z "$ONLY_NODE" ]]; then
                 run_self_check
-                show_defense_outputs
+                show_remote_defense_outputs
+                if [[ "${AUTO_WIPE:-1}" == "1" ]]; then
+                    sleep 2
+                    run_wipe_traces
+                else
+                    show_defense_outputs
+                fi
             fi
             ;;
         mod1)

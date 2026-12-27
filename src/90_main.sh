@@ -15,7 +15,13 @@ main() {
             run_module_2
             if [[ -z "$ONLY_NODE" ]]; then
                 run_self_check
-                show_defense_outputs
+                show_remote_defense_outputs
+                if [[ "${AUTO_WIPE:-1}" == "1" ]]; then
+                    sleep 2
+                    run_wipe_traces
+                else
+                    show_defense_outputs
+                fi
             fi
             ;;
         mod1)

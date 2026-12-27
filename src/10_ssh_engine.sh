@@ -86,11 +86,11 @@ ensure_control_deps() {
     if ((${#missing[@]} > 0)); then
         log_info "Установка управляющих утилит на ${CONTROL_NODE}: ${missing[*]}"
         sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
-        apt-get update -qq
+        apt-get update -qq >/dev/null 2>&1
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
-            "${missing[@]}"
+            "${missing[@]}" >/dev/null 2>&1
     fi
 }
 
@@ -219,7 +219,11 @@ ssh_try_cred() {
     if [[ -n "$proxy_wrapper" ]]; then
         opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
     fi
-    SSHPASS="$pass" setsid -w sshpass -e ssh -n "${opts[@]}" -p "$port" "${user}@${ip}" "true" </dev/null >/dev/null 2>&1
+    local probe_cmd="true"
+    if [[ "$user" != "root" ]]; then
+        probe_cmd="sudo -n true"
+    fi
+    SSHPASS="$pass" setsid -w sshpass -e ssh -n "${opts[@]}" -p "$port" "${user}@${ip}" "$probe_cmd" </dev/null >/dev/null 2>&1
 }
 
 resolve_node_auth() {
@@ -250,8 +254,8 @@ resolve_node_auth() {
         hq-srv|br-srv)
             candidates=(
                 "${SSH_HARDENED_PORT}|sshuser|${EXAM_PASS}"
-                "22|sshuser|${EXAM_PASS}"
                 "22|root|${BOOTSTRAP_PASS}"
+                "22|sshuser|${EXAM_PASS}"
                 "22|root|${EXAM_PASS}"
             )
             ;;
@@ -896,15 +900,6 @@ replayed_scrollback = False
 if is_control:
     if not statements:
         sys.exit(0)
-    if ctrl_tty and pathlib.Path(ctrl_tty).is_char_device():
-        try:
-            cfd = os.open(ctrl_tty, os.O_WRONLY | os.O_NOCTTY)
-            target_fds.append(cfd)
-            opened_owned.append(cfd)
-        except OSError:
-            pass
-    if not target_fds:
-        target_fds.append(sys.stdout.fileno())
 else:
     if not statements and (PTS_SEEN_PATH.exists() or not SCROLLBACK_PATH.is_file()):
         sys.exit(0)
