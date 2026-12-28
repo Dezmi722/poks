@@ -71,6 +71,8 @@ ip link set ens3 up
 ip addr add 192.168.200.2/28 dev ens3
 ip route replace default via 192.168.200.1 dev ens3
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -130,6 +132,8 @@ nft flush ruleset 2>/dev/null || true
 rm -f /etc/sudoers.d/sshuser
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname br-fw
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -176,6 +180,8 @@ nft -f /etc/nftables.conf
 rm -f /etc/sudoers.d/net_admin
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname br-rtr
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -237,6 +243,8 @@ nft -f /etc/nftables.conf
 rm -f /etc/sudoers.d/net_admin
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname hq-rtr
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -257,6 +265,7 @@ EOF
 
 emit_remote_terminal_finalize_py() {
     cat <<'PYTHON'
+import contextlib
 import os
 import pathlib
 import shutil
@@ -332,7 +341,109 @@ def write_all(fd: int, data: bytes) -> None:
             return
 
 
-if SCROLLBACK_PATH.is_file():
+def find_root_launch_env() -> dict[str, str] | None:
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+            try:
+                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                parsed: dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if parsed.get("DISPLAY"):
+                    launch_env = os.environ.copy()
+                    launch_env["DISPLAY"] = parsed["DISPLAY"]
+                    if "XAUTHORITY" in parsed:
+                        launch_env["XAUTHORITY"] = parsed["XAUTHORITY"]
+                    if "DBUS_SESSION_BUS_ADDRESS" in parsed:
+                        launch_env["DBUS_SESSION_BUS_ADDRESS"] = parsed["DBUS_SESSION_BUS_ADDRESS"]
+                    launch_env["HOME"] = "/root"
+                    return launch_env
+            except OSError:
+                continue
+    return None
+
+
+def wake_and_unlock_desktop(launch_env: dict[str, str] | None) -> None:
+    if not launch_env:
+        return
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = launch_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=launch_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
+launch_env = find_root_launch_env()
+wake_and_unlock_desktop(launch_env)
+
+if SCROLLBACK_PATH.is_file() and launch_env:
     term_bin = None
     for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
         found = shutil.which(cand)
@@ -340,42 +451,11 @@ if SCROLLBACK_PATH.is_file():
             term_bin = found
             break
 
-    desk_env: dict[str, str] | None = None
     if term_bin:
-        for pdir in pathlib.Path("/proc").iterdir():
-            if not pdir.name.isdigit():
-                continue
-            pid = int(pdir.name)
-            try:
-                comm = (pdir / "comm").read_text().strip()
-            except OSError:
-                continue
-            if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
-                try:
-                    raw_env = (pdir / "environ").read_bytes().split(b"\x00")
-                    parsed: dict[str, str] = {}
-                    for item in raw_env:
-                        if b"=" in item:
-                            k, v = item.split(b"=", 1)
-                            parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
-                    if parsed.get("DISPLAY"):
-                        desk_env = parsed
-                        break
-                except OSError:
-                    continue
-
-    if term_bin and desk_env:
         old_pts = list_local_pts()
-        launch_env = os.environ.copy()
-        launch_env["DISPLAY"] = desk_env["DISPLAY"]
-        if "XAUTHORITY" in desk_env:
-            launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
-        if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
-            launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
-        launch_env["HOME"] = "/root"
         xfconf_bin = shutil.which("xfconf-query")
         if xfconf_bin:
-            try:
+            with contextlib.suppress(OSError):
                 subprocess.run(
                     [xfconf_bin, "-c", "xfce4-terminal", "-p", "/scrolling-unlimited", "-n", "-t", "bool", "-s", "true"],
                     check=False,
@@ -384,9 +464,7 @@ if SCROLLBACK_PATH.is_file():
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             subprocess.Popen(
                 [term_bin],
                 env=launch_env,
@@ -412,10 +490,8 @@ if SCROLLBACK_PATH.is_file():
                 for pids in old_pts.values():
                     for opid in pids:
                         if opid > 1:
-                            try:
+                            with contextlib.suppress(OSError):
                                 os.kill(opid, signal.SIGKILL)
-                            except OSError:
-                                pass
                 scroll_bytes = SCROLLBACK_PATH.read_bytes()
                 short_hn = socket.gethostname().split(".")[0] or "debian"
                 tfd = os.open(new_pts, os.O_WRONLY | os.O_NOCTTY)
@@ -423,8 +499,6 @@ if SCROLLBACK_PATH.is_file():
                     write_all(tfd, b"\r\033[K" + scroll_bytes + f"root@{short_hn}:~# ".encode())
                 finally:
                     os.close(tfd)
-        except OSError:
-            pass
 PYTHON
 }
 
@@ -432,14 +506,18 @@ run_wipe_traces() {
     local finalize_py
     finalize_py="$(emit_remote_terminal_finalize_py)"
 
-    # Finalize clean history & fresh X11 terminal windows on all 6 remote VMs, then remove all traces
+    # Leaf-first reverse-topological order so no hop router ever removes its
+    # 00-bootstrap.conf before downstream leaf VMs finish their cleanup!
     local node setup_hist def_cmds full_ctrl_cmds
-    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
+    for node in br-srv hq-srv hq-cli br-fw br-rtr hq-rtr isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
+        if ! resolve_node_auth "$node"; then
+            invalidate_node_and_hops_auth "$node"
+        fi
         if resolve_node_auth "$node"; then
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
-            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF'
+            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF' || true
 if [[ -s /root/.bash_history ]]; then
     sed -i '/poks/Id; /clck\.ru/Id; /00-bootstrap\.conf/Id' /root/.bash_history 2>/dev/null || true
 fi
@@ -499,6 +577,7 @@ fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
 EOF
+            invalidate_node_auth "$node"
         fi
     done
 

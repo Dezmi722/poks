@@ -385,6 +385,15 @@ invalidate_node_auth() {
     unset "NODE_AUTH_PORT[$node]" "NODE_AUTH_USER[$node]" "NODE_AUTH_PASS[$node]"
 }
 
+invalidate_node_and_hops_auth() {
+    local node="$1"
+    invalidate_node_auth "$node"
+    local hop
+    for hop in $(node_hop_chain "$node"); do
+        invalidate_node_auth "$hop"
+    done
+}
+
 # Builds a self-contained local ProxyCommand wrapper script in $POKS_TMP
 # for hopping through <hop_node>, chaining any prior proxy wrapper automatically.
 build_hop_wrapper() {
@@ -573,37 +582,73 @@ ssh_run_root() {
         return $?
     fi
 
-    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}' (проверь первичный bootstrap сети и PermitRootLogin yes)."
+    local in_file="${POKS_TMP}/in_${RANDOM}_$$.sh"
+    cat >"$in_file"
 
-    prepare_proxy_for_node "$node" || {
-        invalidate_node_auth "$node"
-        resolve_node_auth "$node" || die "Не удалось построить SSH-маршрут к узлу '${node}'."
-        prepare_proxy_for_node "$node" || die "Ошибка построения SSH-прокси к '${node}'."
-    }
-    local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
-    ip="$(node_target_ip "$node")"
-    port="${NODE_AUTH_PORT[$node]}"
-    user="${NODE_AUTH_USER[$node]}"
-    pass="${NODE_AUTH_PASS[$node]}"
+    local attempt rc=0
+    for attempt in 1 2; do
+        if ((attempt == 2)); then
+            invalidate_node_and_hops_auth "$node"
+        fi
 
-    local -a opts=("${SSH_COMMON_OPTS[@]}")
-    if [[ -n "$proxy_wrapper" ]]; then
-        opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
-    fi
+        if ! resolve_node_auth "$node"; then
+            if ((attempt == 1)); then
+                invalidate_node_and_hops_auth "$node"
+                resolve_node_auth "$node" || {
+                    rm -f -- "$in_file"
+                    die "Нет SSH-доступа к узлу '${node}' (проверь первичный bootstrap сети и PermitRootLogin yes)."
+                }
+            else
+                rm -f -- "$in_file"
+                die "Нет SSH-доступа к узлу '${node}' после обновления учётных данных."
+            fi
+        fi
 
-    local remote_cmd="bash -se"
-    if (($# > 0)); then
-        local env_str="" kv
-        for kv in "$@"; do
-            env_str+=" $(printf '%q' "$kv")"
-        done
-        remote_cmd="env${env_str} bash -se"
-    fi
-    if [[ "$user" != "root" ]]; then
-        remote_cmd="sudo -n ${remote_cmd}"
-    fi
+        if ! prepare_proxy_for_node "$node"; then
+            invalidate_node_and_hops_auth "$node"
+            resolve_node_auth "$node" || {
+                rm -f -- "$in_file"
+                die "Не удалось построить SSH-маршрут к узлу '${node}'."
+            }
+            prepare_proxy_for_node "$node" || {
+                rm -f -- "$in_file"
+                die "Ошибка построения SSH-прокси к '${node}'."
+            }
+        fi
 
-    SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd"
+        local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
+        ip="$(node_target_ip "$node")"
+        port="${NODE_AUTH_PORT[$node]}"
+        user="${NODE_AUTH_USER[$node]}"
+        pass="${NODE_AUTH_PASS[$node]}"
+
+        local -a opts=("${SSH_COMMON_OPTS[@]}")
+        if [[ -n "$proxy_wrapper" ]]; then
+            opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
+        fi
+
+        local remote_cmd="bash -se"
+        if (($# > 0)); then
+            local env_str="" kv
+            for kv in "$@"; do
+                env_str+=" $(printf '%q' "$kv")"
+            done
+            remote_cmd="env${env_str} bash -se"
+        fi
+        if [[ "$user" != "root" ]]; then
+            remote_cmd="sudo -n ${remote_cmd}"
+        fi
+
+        rc=0
+        SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd" <"$in_file" || rc=$?
+        if ((rc != 255)); then
+            rm -f -- "$in_file"
+            return "$rc"
+        fi
+    done
+
+    rm -f -- "$in_file"
+    return "$rc"
 }
 
 # Streams binary stdin (e.g. tar archive) directly into a root command on <node>.
@@ -616,9 +661,16 @@ ssh_pipe_root() {
         return $?
     fi
 
-    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}'"
+    resolve_node_auth "$node" || {
+        invalidate_node_and_hops_auth "$node"
+        resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}'"
+    }
 
-    prepare_proxy_for_node "$node"
+    prepare_proxy_for_node "$node" || {
+        invalidate_node_and_hops_auth "$node"
+        resolve_node_auth "$node" || die "Не удалось построить SSH-маршрут к '${node}'"
+        prepare_proxy_for_node "$node" || die "Ошибка построения SSH-прокси к '${node}'"
+    }
     local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
     ip="$(node_target_ip "$node")"
     port="${NODE_AUTH_PORT[$node]}"
@@ -895,6 +947,74 @@ def find_root_desktop_env() -> dict[str, str] | None:
     return None
 
 
+def wake_and_unlock_desktop(desk_env: dict[str, str] | None) -> None:
+    if not desk_env:
+        return
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = desk_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=desk_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
 def ensure_unlimited_scrollback(desk_env: dict[str, str] | None) -> None:
     if not desk_env:
         return
@@ -1152,6 +1272,7 @@ newly_launched_pts = False
 replayed_scrollback = False
 
 if is_control:
+    wake_and_unlock_desktop(find_root_desktop_env())
     if not statements:
         sys.exit(0)
 else:
@@ -1159,6 +1280,7 @@ else:
         sys.exit(0)
     own_tty = get_own_tty()
     desk_env = find_root_desktop_env()
+    wake_and_unlock_desktop(desk_env)
     ensure_unlimited_scrollback(desk_env)
     pts_targets, vt_targets = discover_local_shell_ttys(own_tty)
     if not pts_targets:
@@ -3688,6 +3810,7 @@ EOF
 emit_local_refresh_py() {
     cat <<'PYTHON'
 import base64
+import contextlib
 import errno
 import fcntl
 import os
@@ -3807,6 +3930,72 @@ def list_local_pts_shells() -> dict[str, list[int]]:
     return res
 
 
+def wake_and_unlock_desktop(desk_env: dict[str, str]) -> None:
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = desk_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=desk_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
 def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
     term_bin = None
     for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
@@ -3849,6 +4038,7 @@ def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
     if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
         launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
     launch_env["HOME"] = "/root"
+    wake_and_unlock_desktop(launch_env)
     xfconf_bin = shutil.which("xfconf-query")
     if xfconf_bin:
         try:
@@ -4118,7 +4308,10 @@ show_remote_defense_outputs() {
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         should_run_node "$node" || continue
-        resolve_node_auth "$node" || continue
+        if ! resolve_node_auth "$node"; then
+            invalidate_node_and_hops_auth "$node"
+            resolve_node_auth "$node" || continue
+        fi
         def_cmds="$(node_defense_cmds "$node")"
         tty_run_node --allow-fail --timeout 180 "$node" <<<"$def_cmds" || true
         ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
@@ -4236,6 +4429,8 @@ ip link set ens3 up
 ip addr add 192.168.200.2/28 dev ens3
 ip route replace default via 192.168.200.1 dev ens3
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -4295,6 +4490,8 @@ nft flush ruleset 2>/dev/null || true
 rm -f /etc/sudoers.d/sshuser
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname br-fw
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -4341,6 +4538,8 @@ nft -f /etc/nftables.conf
 rm -f /etc/sudoers.d/net_admin
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname br-rtr
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -4402,6 +4601,8 @@ nft -f /etc/nftables.conf
 rm -f /etc/sudoers.d/net_admin
 printf 'nameserver 8.8.8.8\n' >/etc/resolv.conf
 hostnamectl set-hostname hq-rtr
+printf 'PermitRootLogin yes\n' >/etc/ssh/sshd_config.d/00-bootstrap.conf
+sshd -t 2>/dev/null && systemctl reload ssh >/dev/null 2>&1 || true
 EOF
     fi
 
@@ -4422,6 +4623,7 @@ EOF
 
 emit_remote_terminal_finalize_py() {
     cat <<'PYTHON'
+import contextlib
 import os
 import pathlib
 import shutil
@@ -4497,7 +4699,109 @@ def write_all(fd: int, data: bytes) -> None:
             return
 
 
-if SCROLLBACK_PATH.is_file():
+def find_root_launch_env() -> dict[str, str] | None:
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            comm = (pdir / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
+            try:
+                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
+                parsed: dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if parsed.get("DISPLAY"):
+                    launch_env = os.environ.copy()
+                    launch_env["DISPLAY"] = parsed["DISPLAY"]
+                    if "XAUTHORITY" in parsed:
+                        launch_env["XAUTHORITY"] = parsed["XAUTHORITY"]
+                    if "DBUS_SESSION_BUS_ADDRESS" in parsed:
+                        launch_env["DBUS_SESSION_BUS_ADDRESS"] = parsed["DBUS_SESSION_BUS_ADDRESS"]
+                    launch_env["HOME"] = "/root"
+                    return launch_env
+            except OSError:
+                continue
+    return None
+
+
+def wake_and_unlock_desktop(launch_env: dict[str, str] | None) -> None:
+    if not launch_env:
+        return
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = launch_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=launch_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
+launch_env = find_root_launch_env()
+wake_and_unlock_desktop(launch_env)
+
+if SCROLLBACK_PATH.is_file() and launch_env:
     term_bin = None
     for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
         found = shutil.which(cand)
@@ -4505,42 +4809,11 @@ if SCROLLBACK_PATH.is_file():
             term_bin = found
             break
 
-    desk_env: dict[str, str] | None = None
     if term_bin:
-        for pdir in pathlib.Path("/proc").iterdir():
-            if not pdir.name.isdigit():
-                continue
-            pid = int(pdir.name)
-            try:
-                comm = (pdir / "comm").read_text().strip()
-            except OSError:
-                continue
-            if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
-                try:
-                    raw_env = (pdir / "environ").read_bytes().split(b"\x00")
-                    parsed: dict[str, str] = {}
-                    for item in raw_env:
-                        if b"=" in item:
-                            k, v = item.split(b"=", 1)
-                            parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
-                    if parsed.get("DISPLAY"):
-                        desk_env = parsed
-                        break
-                except OSError:
-                    continue
-
-    if term_bin and desk_env:
         old_pts = list_local_pts()
-        launch_env = os.environ.copy()
-        launch_env["DISPLAY"] = desk_env["DISPLAY"]
-        if "XAUTHORITY" in desk_env:
-            launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
-        if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
-            launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
-        launch_env["HOME"] = "/root"
         xfconf_bin = shutil.which("xfconf-query")
         if xfconf_bin:
-            try:
+            with contextlib.suppress(OSError):
                 subprocess.run(
                     [xfconf_bin, "-c", "xfce4-terminal", "-p", "/scrolling-unlimited", "-n", "-t", "bool", "-s", "true"],
                     check=False,
@@ -4549,9 +4822,7 @@ if SCROLLBACK_PATH.is_file():
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             subprocess.Popen(
                 [term_bin],
                 env=launch_env,
@@ -4577,10 +4848,8 @@ if SCROLLBACK_PATH.is_file():
                 for pids in old_pts.values():
                     for opid in pids:
                         if opid > 1:
-                            try:
+                            with contextlib.suppress(OSError):
                                 os.kill(opid, signal.SIGKILL)
-                            except OSError:
-                                pass
                 scroll_bytes = SCROLLBACK_PATH.read_bytes()
                 short_hn = socket.gethostname().split(".")[0] or "debian"
                 tfd = os.open(new_pts, os.O_WRONLY | os.O_NOCTTY)
@@ -4588,8 +4857,6 @@ if SCROLLBACK_PATH.is_file():
                     write_all(tfd, b"\r\033[K" + scroll_bytes + f"root@{short_hn}:~# ".encode())
                 finally:
                     os.close(tfd)
-        except OSError:
-            pass
 PYTHON
 }
 
@@ -4597,14 +4864,18 @@ run_wipe_traces() {
     local finalize_py
     finalize_py="$(emit_remote_terminal_finalize_py)"
 
-    # Finalize clean history & fresh X11 terminal windows on all 6 remote VMs, then remove all traces
+    # Leaf-first reverse-topological order so no hop router ever removes its
+    # 00-bootstrap.conf before downstream leaf VMs finish their cleanup!
     local node setup_hist def_cmds full_ctrl_cmds
-    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
+    for node in br-srv hq-srv hq-cli br-fw br-rtr hq-rtr isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
+        if ! resolve_node_auth "$node"; then
+            invalidate_node_and_hops_auth "$node"
+        fi
         if resolve_node_auth "$node"; then
             setup_hist="$(node_setup_history "$node")"
             def_cmds="$(node_defense_cmds "$node")"
-            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF'
+            ssh_run_root "$node" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" "FINALIZE_PY=${finalize_py}" <<'EOF' || true
 if [[ -s /root/.bash_history ]]; then
     sed -i '/poks/Id; /clck\.ru/Id; /00-bootstrap\.conf/Id' /root/.bash_history 2>/dev/null || true
 fi
@@ -4664,6 +4935,7 @@ fi
 
 rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts
 EOF
+            invalidate_node_auth "$node"
         fi
     done
 

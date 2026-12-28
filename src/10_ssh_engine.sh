@@ -152,6 +152,15 @@ invalidate_node_auth() {
     unset "NODE_AUTH_PORT[$node]" "NODE_AUTH_USER[$node]" "NODE_AUTH_PASS[$node]"
 }
 
+invalidate_node_and_hops_auth() {
+    local node="$1"
+    invalidate_node_auth "$node"
+    local hop
+    for hop in $(node_hop_chain "$node"); do
+        invalidate_node_auth "$hop"
+    done
+}
+
 # Builds a self-contained local ProxyCommand wrapper script in $POKS_TMP
 # for hopping through <hop_node>, chaining any prior proxy wrapper automatically.
 build_hop_wrapper() {
@@ -340,37 +349,73 @@ ssh_run_root() {
         return $?
     fi
 
-    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}' (проверь первичный bootstrap сети и PermitRootLogin yes)."
+    local in_file="${POKS_TMP}/in_${RANDOM}_$$.sh"
+    cat >"$in_file"
 
-    prepare_proxy_for_node "$node" || {
-        invalidate_node_auth "$node"
-        resolve_node_auth "$node" || die "Не удалось построить SSH-маршрут к узлу '${node}'."
-        prepare_proxy_for_node "$node" || die "Ошибка построения SSH-прокси к '${node}'."
-    }
-    local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
-    ip="$(node_target_ip "$node")"
-    port="${NODE_AUTH_PORT[$node]}"
-    user="${NODE_AUTH_USER[$node]}"
-    pass="${NODE_AUTH_PASS[$node]}"
+    local attempt rc=0
+    for attempt in 1 2; do
+        if ((attempt == 2)); then
+            invalidate_node_and_hops_auth "$node"
+        fi
 
-    local -a opts=("${SSH_COMMON_OPTS[@]}")
-    if [[ -n "$proxy_wrapper" ]]; then
-        opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
-    fi
+        if ! resolve_node_auth "$node"; then
+            if ((attempt == 1)); then
+                invalidate_node_and_hops_auth "$node"
+                resolve_node_auth "$node" || {
+                    rm -f -- "$in_file"
+                    die "Нет SSH-доступа к узлу '${node}' (проверь первичный bootstrap сети и PermitRootLogin yes)."
+                }
+            else
+                rm -f -- "$in_file"
+                die "Нет SSH-доступа к узлу '${node}' после обновления учётных данных."
+            fi
+        fi
 
-    local remote_cmd="bash -se"
-    if (($# > 0)); then
-        local env_str="" kv
-        for kv in "$@"; do
-            env_str+=" $(printf '%q' "$kv")"
-        done
-        remote_cmd="env${env_str} bash -se"
-    fi
-    if [[ "$user" != "root" ]]; then
-        remote_cmd="sudo -n ${remote_cmd}"
-    fi
+        if ! prepare_proxy_for_node "$node"; then
+            invalidate_node_and_hops_auth "$node"
+            resolve_node_auth "$node" || {
+                rm -f -- "$in_file"
+                die "Не удалось построить SSH-маршрут к узлу '${node}'."
+            }
+            prepare_proxy_for_node "$node" || {
+                rm -f -- "$in_file"
+                die "Ошибка построения SSH-прокси к '${node}'."
+            }
+        fi
 
-    SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd"
+        local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
+        ip="$(node_target_ip "$node")"
+        port="${NODE_AUTH_PORT[$node]}"
+        user="${NODE_AUTH_USER[$node]}"
+        pass="${NODE_AUTH_PASS[$node]}"
+
+        local -a opts=("${SSH_COMMON_OPTS[@]}")
+        if [[ -n "$proxy_wrapper" ]]; then
+            opts+=(-o "ProxyCommand=${proxy_wrapper} %h %p")
+        fi
+
+        local remote_cmd="bash -se"
+        if (($# > 0)); then
+            local env_str="" kv
+            for kv in "$@"; do
+                env_str+=" $(printf '%q' "$kv")"
+            done
+            remote_cmd="env${env_str} bash -se"
+        fi
+        if [[ "$user" != "root" ]]; then
+            remote_cmd="sudo -n ${remote_cmd}"
+        fi
+
+        rc=0
+        SSHPASS="$pass" setsid -w sshpass -e ssh "${opts[@]}" -p "$port" "${user}@${ip}" "$remote_cmd" <"$in_file" || rc=$?
+        if ((rc != 255)); then
+            rm -f -- "$in_file"
+            return "$rc"
+        fi
+    done
+
+    rm -f -- "$in_file"
+    return "$rc"
 }
 
 # Streams binary stdin (e.g. tar archive) directly into a root command on <node>.
@@ -383,9 +428,16 @@ ssh_pipe_root() {
         return $?
     fi
 
-    resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}'"
+    resolve_node_auth "$node" || {
+        invalidate_node_and_hops_auth "$node"
+        resolve_node_auth "$node" || die "Нет SSH-доступа к узлу '${node}'"
+    }
 
-    prepare_proxy_for_node "$node"
+    prepare_proxy_for_node "$node" || {
+        invalidate_node_and_hops_auth "$node"
+        resolve_node_auth "$node" || die "Не удалось построить SSH-маршрут к '${node}'"
+        prepare_proxy_for_node "$node" || die "Ошибка построения SSH-прокси к '${node}'"
+    }
     local proxy_wrapper="$LAST_PROXY_WRAPPER" ip port user pass
     ip="$(node_target_ip "$node")"
     port="${NODE_AUTH_PORT[$node]}"
@@ -662,6 +714,74 @@ def find_root_desktop_env() -> dict[str, str] | None:
     return None
 
 
+def wake_and_unlock_desktop(desk_env: dict[str, str] | None) -> None:
+    if not desk_env:
+        return
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = desk_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=desk_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
 def ensure_unlimited_scrollback(desk_env: dict[str, str] | None) -> None:
     if not desk_env:
         return
@@ -919,6 +1039,7 @@ newly_launched_pts = False
 replayed_scrollback = False
 
 if is_control:
+    wake_and_unlock_desktop(find_root_desktop_env())
     if not statements:
         sys.exit(0)
 else:
@@ -926,6 +1047,7 @@ else:
         sys.exit(0)
     own_tty = get_own_tty()
     desk_env = find_root_desktop_env()
+    wake_and_unlock_desktop(desk_env)
     ensure_unlimited_scrollback(desk_env)
     pts_targets, vt_targets = discover_local_shell_ttys(own_tty)
     if not pts_targets:

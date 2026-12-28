@@ -841,6 +841,7 @@ EOF
 emit_local_refresh_py() {
     cat <<'PYTHON'
 import base64
+import contextlib
 import errno
 import fcntl
 import os
@@ -960,6 +961,72 @@ def list_local_pts_shells() -> dict[str, list[int]]:
     return res
 
 
+def wake_and_unlock_desktop(desk_env: dict[str, str]) -> None:
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            comm = (pdir / "comm").read_text().strip()
+            if comm in ("light-locker", "xscreensaver"):
+                os.kill(int(pdir.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    loginctl_bin = shutil.which("loginctl")
+    if loginctl_bin:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [loginctl_bin, "unlock-sessions"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    disp_short = desk_env.get("DISPLAY", ":0").split(".")[0]
+    target_vt = ""
+    for pdir in pathlib.Path("/proc").iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() != "Xorg":
+                continue
+            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
+        except OSError:
+            continue
+        if disp_short in args:
+            for arg in args:
+                if arg.startswith("vt") and arg[2:].isdigit():
+                    target_vt = arg[2:]
+                    break
+            if target_vt:
+                break
+
+    chvt_bin = shutil.which("chvt")
+    if chvt_bin and target_vt:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [chvt_bin, target_vt],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    xset_bin = shutil.which("xset")
+    if xset_bin:
+        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [xset_bin, *xargs],
+                    check=False,
+                    env=desk_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
 def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
     term_bin = None
     for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
@@ -1002,6 +1069,7 @@ def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
     if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
         launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
     launch_env["HOME"] = "/root"
+    wake_and_unlock_desktop(launch_env)
     xfconf_bin = shutil.which("xfconf-query")
     if xfconf_bin:
         try:
@@ -1271,7 +1339,10 @@ show_remote_defense_outputs() {
     for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
         [[ "$node" == "$CONTROL_NODE" ]] && continue
         should_run_node "$node" || continue
-        resolve_node_auth "$node" || continue
+        if ! resolve_node_auth "$node"; then
+            invalidate_node_and_hops_auth "$node"
+            resolve_node_auth "$node" || continue
+        fi
         def_cmds="$(node_defense_cmds "$node")"
         tty_run_node --allow-fail --timeout 180 "$node" <<<"$def_cmds" || true
         ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
