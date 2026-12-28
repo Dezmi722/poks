@@ -233,250 +233,125 @@ EOF
     fi
 }
 
-# Returns the exhaustive post-ping proof & verification command suite for <node>
-# covering every single configured parameter and criterion of Module 1 + Module 2.
+# Returns the full set of read-only verification commands for <node> covering Modules 1 & 2.
 node_defense_cmds() {
     local node="$1"
     case "$node" in
         isp)
             cat <<'CMDS'
-ping -c 3 -W 2 172.16.1.2
-ping -c 3 -W 2 172.16.2.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-ip -br -4 a
-ip -4 a
-ip r
-cat /etc/network/interfaces
+ip -br a
 sysctl net.ipv4.ip_forward
-cat /etc/sysctl.d/99-forward.conf
-cat /etc/nftables.conf
 nft list ruleset
 grep -vE '^(#|$)' /etc/chrony/chrony.conf
 chronyc tracking
-chronyc sources -v
-ss -ulpn | grep :123
-curl -sI http://172.16.1.2:8080 | head -n 8
-curl -fsS http://172.16.1.2:8080 | grep -o 'DemoTest'
-curl -sI http://172.16.2.2:8080 | head -n 8
-timeout 3 bash -c 'exec 3<>/dev/tcp/172.16.1.2/2027 && head -n 1 <&3'
-timeout 3 bash -c 'exec 3<>/dev/tcp/172.16.2.2/2027 && head -n 1 <&3'
-systemctl is-active nftables chrony ssh
+chronyc sources
+curl -sI http://172.16.1.2:8080 | head -n 5
+curl -sI http://172.16.2.2:8080 | head -n 5
 CMDS
             ;;
         hq-rtr)
             cat <<'CMDS'
-ping -c 3 -W 2 172.16.1.1
-ping -c 3 -W 2 10.10.10.2
-ping -c 3 -W 2 192.168.100.2
-ping -c 3 -W 2 192.168.200.2
-ping -c 3 -W 2 172.16.20.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-cat /etc/resolv.conf
-id net_admin && groups net_admin
-cat /etc/sudoers.d/net_admin
-sudo -l -U net_admin
-ovs-vsctl show
-ip -br -4 a
-ip -4 a
+ip -br a
 ip -d link show tun1
-cat /etc/network/interfaces
 sysctl net.ipv4.ip_forward
-cat /etc/sysctl.d/99-forward.conf
-grep '^ospfd=' /etc/frr/daemons
-vtysh -c "show running-config"
+id net_admin && sudo -l -U net_admin
+ovs-vsctl show
 vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip ospf interface tun1"
 vtysh -c "show ip route ospf"
-ip r
-cat /etc/default/isc-dhcp-server
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
 cat /etc/dhcp/dhcpd.conf
-tail -n 20 /var/lib/dhcp/dhcpd.leases
-cat /etc/nftables.conf
+systemctl is-active isc-dhcp-server
 nft list ruleset
-dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
-systemctl is-active openvswitch-switch frr isc-dhcp-server nftables ssh
+cat /etc/resolv.conf
 CMDS
             ;;
         br-rtr)
             cat <<'CMDS'
-ping -c 3 -W 2 172.16.2.1
-ping -c 3 -W 2 10.10.10.1
-ping -c 3 -W 2 172.16.10.2
-ping -c 3 -W 2 172.16.20.2
-ping -c 3 -W 2 192.168.100.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-cat /etc/resolv.conf
-id net_admin && groups net_admin
-cat /etc/sudoers.d/net_admin
-sudo -l -U net_admin
-ip -br -4 a
-ip -4 a
+ip -br a
 ip -d link show tun1
-cat /etc/network/interfaces
 sysctl net.ipv4.ip_forward
-cat /etc/sysctl.d/99-forward.conf
-grep '^ospfd=' /etc/frr/daemons
-vtysh -c "show running-config"
+id net_admin && sudo -l -U net_admin
 vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip ospf interface tun1"
-vtysh -c "show ip ospf interface ens4"
 vtysh -c "show ip route ospf"
-ip r
-cat /etc/nftables.conf
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
 nft list ruleset
-grep -vE '^(#|$)' /etc/chrony/chrony.conf
-chronyc tracking
-chronyc sources -v
-dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
-systemctl is-active frr nftables chrony ssh
+chronyc sources
+cat /etc/resolv.conf
 CMDS
             ;;
         br-fw)
             cat <<'CMDS'
-ping -c 3 -W 2 172.16.10.1
-ping -c 3 -W 2 172.16.20.2
-ping -c 3 -W 2 192.168.100.2
-ping -c 3 -W 2 192.168.200.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-cat /etc/resolv.conf
-id sshuser && groups sshuser
-cat /etc/sudoers.d/sshuser
-sudo -l -U sshuser
-ip -br -4 a
-ip -4 a
-cat /etc/network/interfaces
-sysctl net.ipv4.ip_forward
-cat /etc/sysctl.d/99-forward.conf
-grep '^ospfd=' /etc/frr/daemons
-vtysh -c "show running-config"
-vtysh -c "show ip ospf neighbor"
-vtysh -c "show ip ospf interface ens3"
-vtysh -c "show ip route ospf"
+ip -br a
 ip r
-cat /etc/nftables.conf
+sysctl net.ipv4.ip_forward
+id sshuser && sudo -l -U sshuser
+vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip route ospf"
+grep -E 'ospf|authentication|md5' /etc/frr/frr.conf
 nft list ruleset
-dig +short hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo
-systemctl is-active frr nftables ssh
+cat /etc/resolv.conf
 CMDS
             ;;
         hq-srv)
             cat <<'CMDS'
-ping -c 3 -W 2 192.168.100.1
-ping -c 3 -W 2 192.168.200.2
-ping -c 3 -W 2 172.16.20.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-cat /etc/resolv.conf
-ip -br -4 a
-ip -4 a
-ip r
-cat /etc/network/interfaces
-id sshuser && groups sshuser
-cat /etc/sudoers.d/sshuser
-sudo -l -U sshuser
-cat /etc/ssh/sshd_config.d/99-exam.conf
-cat /etc/ssh_banner
-ss -tulpn | grep -E ':(2027|53|80|3306|123)\b'
+ip -br a
+id sshuser && sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
+ss -tulpn | grep -E '2027|53|80|3306'
 grep -vE '^(#|$)' /etc/dnsmasq.conf
-for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do printf "%-22s -> %s\n" "$h.au-team.irpo" "$(dig +short @192.168.100.2 "$h.au-team.irpo" A)"; done
-dig +short @192.168.100.2 -x 192.168.100.2
-dig +short @192.168.100.2 -x 172.16.20.2
-dig +short @192.168.100.2 _ldap._tcp.au-team.irpo SRV
-grep -vE '^(#|$)' /etc/chrony/chrony.conf
-chronyc tracking
-chronyc sources -v
-mariadb -e "SHOW DATABASES; SELECT User,Host FROM mysql.user WHERE User='web'; SHOW TABLES IN webdb;"
-ls -la /var/www/html/
-grep -E '^\$(servername|username|dbname)' /var/www/html/index.php
-curl -sI http://127.0.0.1/ | head -n 8
-curl -fsS http://127.0.0.1/
-systemctl is-active dnsmasq chrony mariadb apache2 ssh
+dig @192.168.100.2 hq-rtr.au-team.irpo br-rtr.au-team.irpo br-fw.au-team.irpo hq-srv.au-team.irpo hq-cli.au-team.irpo br-srv.au-team.irpo web.au-team.irpo docker.au-team.irpo +short
+dig @192.168.100.2 -x 192.168.100.2 -x 172.16.20.2 +short
+mariadb -e "SHOW DATABASES; SELECT User,Host FROM mysql.user WHERE User='web';"
+curl -s http://127.0.0.1 | grep -o 'DemoTest'
+chronyc sources
+systemctl is-active dnsmasq apache2 mariadb
 CMDS
             ;;
         br-srv)
             cat <<'CMDS'
-ping -c 3 -W 2 172.16.20.1
-ping -c 3 -W 2 192.168.100.2
-ping -c 3 -W 2 192.168.200.2
 hostnamectl
 timedatectl
-cat /etc/hosts
-cat /etc/resolv.conf
-ip -br -4 a
-ip -4 a
-ip r
-cat /etc/network/interfaces
-id sshuser && groups sshuser
-cat /etc/sudoers.d/sshuser
-sudo -l -U sshuser
-cat /etc/ssh/sshd_config.d/99-exam.conf
-cat /etc/ssh_banner
-ss -tulpn | grep -E ':(2027|53|88|389|445|8080)\b'
-grep -vE '^(#|$)' /etc/chrony/chrony.conf
-chronyc tracking
-chronyc sources -v
-cat /etc/samba/smb.conf
+ip -br a
+id sshuser && sudo -l -U sshuser
+cat /etc/ssh/sshd_config.d/99-exam.conf && cat /etc/ssh_banner
+ss -tulpn | grep 2027
 samba-tool domain level show
-samba-tool domain passwordsettings show
-samba-tool group list | grep -x hq
-samba-tool group listmembers hq
 samba-tool user list
-host -t SRV _ldap._tcp.au-team.irpo 127.0.0.1
-host -t SRV _kerberos._udp.au-team.irpo 127.0.0.1
-for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do host -t A "$h.au-team.irpo" 127.0.0.1; done
-cat /root/testapp/compose.yaml
-docker images
+samba-tool group listmembers hq
+samba-tool domain passwordsettings show
 docker ps
-curl -sI http://127.0.0.1:8080/ | head -n 8
-cat /etc/ansible/ansible.cfg
-cat /etc/ansible/hosts
+curl -sI http://127.0.0.1:8080 | head -n 5
 ansible-inventory --graph
 ansible all -m ping
-systemctl is-active chrony samba-ad-dc docker ssh
+chronyc sources
+systemctl is-active samba-ad-dc docker
 CMDS
             ;;
         hq-cli)
             cat <<'CMDS'
-ping -c 3 -W 2 192.168.200.1
-ping -c 3 -W 2 192.168.100.2
-ping -c 3 -W 2 172.16.20.2
-ping -c 3 -W 2 web.au-team.irpo
 hostnamectl
 timedatectl
-cat /etc/hosts
+ip -br a
 cat /etc/network/interfaces
-ip -br -4 a
-ip -4 a show ens3
-ip r
 cat /etc/resolv.conf
-id sshuser && sudo -l -U sshuser
-for h in hq-rtr br-rtr br-fw hq-srv hq-cli br-srv web docker; do printf "%-22s -> %s\n" "$h.au-team.irpo" "$(dig +short "$h.au-team.irpo" A)"; done
-dig +short -x 192.168.100.2
-dig +short -x 172.16.20.2
-grep -vE '^(#|$)' /etc/chrony/chrony.conf
-chronyc tracking
-chronyc sources -v
-cat /etc/krb5.conf
+dig hq-srv.au-team.irpo br-srv.au-team.irpo web.au-team.irpo +short
+chronyc sources
 realm list
 id hquser1@au-team.irpo
-id hquser2@au-team.irpo
-getent group hq@au-team.irpo
 cat /etc/sudoers.d/hq-users
 sudo -l -U hquser1@au-team.irpo
-curl -sI http://hq-srv.au-team.irpo/ | head -n 5
-curl -fsS http://hq-srv.au-team.irpo/ | grep -o 'DemoTest'
-curl -sI http://br-srv.au-team.irpo:8080/ | head -n 5
-dpkg -s yandex-browser-stable | grep -E '^(Package|Status|Version):'
-systemctl is-active chrony sssd ssh
+dpkg -l | grep yandex-browser
+ping -c2 172.16.20.2
 CMDS
             ;;
     esac
@@ -499,7 +374,7 @@ nmcli dev set ens5 managed no
 nano /etc/network/interfaces
 ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
 ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -528,7 +403,7 @@ passwd net_admin
 usermod -aG sudo net_admin
 echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/net_admin
 chmod 0440 /etc/sudoers.d/net_admin
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 systemctl enable --now openvswitch-switch
 ovs-vsctl add-br hq-sw
@@ -581,7 +456,7 @@ chmod 0440 /etc/sudoers.d/net_admin
 ip tunnel add tun1 mode gre local 172.16.2.2 remote 172.16.1.2 ttl 64
 ip addr add 10.10.10.2/30 dev tun1 && ip link set tun1 up
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
 systemctl enable --now frr && systemctl restart frr
@@ -615,7 +490,7 @@ usermod -aG sudo sshuser
 echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/sshuser
 chmod 0440 /etc/sudoers.d/sshuser
 nano /etc/network/interfaces
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-forward.conf
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-poks-forward.conf
 sysctl --system
 nano /etc/nftables.conf
 nft -f /etc/nftables.conf
@@ -752,600 +627,208 @@ realm permit --all
 systemctl enable --now sssd && systemctl restart sssd
 nano /etc/sudoers.d/hq-users
 chmod 0440 /etc/sudoers.d/hq-users && visudo -cf /etc/sudoers.d/hq-users
-install -d -m 0755 /usr/share/keyrings
-curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /usr/share/keyrings/yandex-browser.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG | gpg --dearmor --yes -o /etc/apt/keyrings/yandex-browser.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/yandex-browser.gpg] https://repo.yandex.ru/yandex-browser/deb stable main" > /etc/apt/sources.list.d/yandex-browser.list
 apt update && apt install -y yandex-browser-stable
 HIST
             ;;
     esac
 }
 
-# Returns the full live idempotent Module 1 + Module 2 + verification replay script
-# for the control node (ISP) so that after clearing orchestrator logs, scrolling up
-# ISP's terminal also shows the complete live setup of both modules.
-control_node_live_replay_cmds() {
-    local node="$1"
-    if [[ "$node" == "isp" ]]; then
-        cat <<EOF
-nmcli dev connect ens3 2>/dev/null || true
-sed -i '/cdrom:/s/^/#/' /etc/apt/sources.list 2>/dev/null || true
-hostnamectl set-hostname isp.au-team.irpo
-timedatectl set-timezone ${POKS_TZ}
-cat >/etc/hosts <<'HOSTS'
-127.0.0.1       localhost
-172.16.1.1      isp.au-team.irpo isp
-::1             localhost ip6-localhost ip6-loopback
-HOSTS
-DEBIAN_FRONTEND=noninteractive apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y nftables openssh-server curl wget dnsutils
-nmcli dev set ens4 managed no 2>/dev/null || true
-nmcli dev set ens5 managed no 2>/dev/null || true
-cat >/etc/network/interfaces <<'NET'
-source /etc/network/interfaces.d/*
+# Spawns a post-exit detached worker that refreshes the active control terminal
+# (/dev/tty1..6 or /dev/pts/*), wipes all script/wget output & blue bars, reloads
+# bash so PS1 shows the real hostname (root@isp:~#), loads M1+M2 history, and
+# types the node's verification commands interactively.
+schedule_local_tty_refresh() {
+    local ctrl_tty="$1"
+    local def_cmds="$2"
 
-auto lo
-iface lo inet loopback
+    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
+        cleanup_runtime_tmp
+        CMDS_NL="$def_cmds" TARGET_TTY="$ctrl_tty" nohup python3 -c '
+import fcntl, os, pathlib, subprocess, sys, termios, time
 
-allow-hotplug ens3
-auto ens3
-iface ens3 inet dhcp
+time.sleep(0.45)
+tty_path = os.environ.get("TARGET_TTY", "")
+cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
 
-auto ens4
-iface ens4 inet static
-    address 172.16.1.1/28
-
-auto ens5
-iface ens5 inet static
-    address 172.16.2.1/28
-NET
-ip link set ens4 up && ip addr replace 172.16.1.1/28 dev ens4
-ip link set ens5 up && ip addr replace 172.16.2.1/28 dev ens5
-echo "net.ipv4.ip_forward = 1" >/etc/sysctl.d/99-forward.conf
-sysctl --system
-cat >/etc/nftables.conf <<'NFT'
-flush ruleset
-
-table inet filter {
-    chain input   { type filter hook input priority filter; policy accept; }
-    chain forward { type filter hook forward priority filter; policy accept; }
-    chain output  { type filter hook output priority filter; policy accept; }
-}
-
-table ip nat {
-    chain postrouting {
-        type nat hook postrouting priority srcnat; policy accept;
-        meta l4proto { gre, ipip, ospf } return
-        oifname "ens3" masquerade
-    }
-}
-NFT
-nft -f /etc/nftables.conf
-systemctl enable --now nftables
-DEBIAN_FRONTEND=noninteractive apt-get install -y chrony
-sed -i '/^server ntp1\.vniiftri\.ru/d; /^local stratum 5/d; /^allow 0\.0\.0\.0\/0/d' /etc/chrony/chrony.conf
-sed -i 's/^[[:space:]]*pool /#pool /; s/^[[:space:]]*server /#server /; s|^[[:space:]]*sourcedir /run/chrony-dhcp|#sourcedir /run/chrony-dhcp|' /etc/chrony/chrony.conf
-cat >>/etc/chrony/chrony.conf <<'NTP'
-server ntp1.vniiftri.ru iburst prefer
-local stratum 5
-allow 0.0.0.0/0
-NTP
-systemctl enable --now chrony
-systemctl restart chrony
-chronyc makestep 2>/dev/null || true
-EOF
-    fi
-    node_defense_cmds "$node"
-}
-
-emit_local_refresh_py() {
-    cat <<'PYTHON'
-import base64
-import contextlib
-import errno
-import fcntl
-import os
-import pathlib
-import pty
-import re
-import select
-import shutil
-import signal
-import socket
-import struct
-import subprocess
-import sys
-import termios
-import time
-
-time.sleep(0.40)
-old_tty_path = os.environ.get("TARGET_TTY", "")
-old_shell_pid = int(os.environ.get("OLD_SHELL_PID", "0") or "0")
-raw_b64 = os.environ.get("SCRIPT_B64", "")
-script_text = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
-script_text = script_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
-
-HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z0-9_]+))""")
-
-
-def split_statements(text: str) -> list[str]:
-    stmts: list[str] = []
-    cur: list[str] = []
-    heredoc_delim: str | None = None
-    heredoc_strip_tabs = False
-    for line in text.splitlines():
-        if heredoc_delim is not None:
-            cur.append(line)
-            chk = line.lstrip("\t") if heredoc_strip_tabs else line
-            if chk == heredoc_delim:
-                heredoc_delim = None
-                heredoc_strip_tabs = False
-                stmts.append("\n".join(cur))
-                cur = []
-            continue
-        if not cur:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-        cur.append(line)
-        m = HEREDOC_RE.search(line)
-        if m:
-            heredoc_strip_tabs = m.group(1) == "-"
-            heredoc_delim = m.group(2) or m.group(3) or m.group(4)
-            continue
-        if line.rstrip().endswith("\\"):
-            continue
-        stmts.append("\n".join(cur))
-        cur = []
-    if cur:
-        stmts.append("\n".join(cur))
-    return stmts
-
-
-statements = split_statements(script_text)
-
-
-def write_hist() -> None:
-    clean = [s for s in statements if s.strip() not in ("exec bash", "history -a && exec bash")]
+def append_hist():
     try:
-        with open("/root/.bash_history", "w", encoding="utf-8") as hf:
-            hf.write("\n".join(clean) + "\n")
+        with open("/root/.bash_history", "a", encoding="utf-8") as hf:
+            hf.write("\n".join(cmds) + "\n")
         os.chmod("/root/.bash_history", 0o600)
     except OSError:
         pass
 
-
-def proc_uid(pid: int) -> int:
-    try:
-        for ln in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
-            if ln.startswith("Uid:"):
-                return int(ln.split()[2])
-    except (OSError, ValueError, IndexError):
-        pass
-    return -1
-
-
-def has_sshd_ancestor(pid: int) -> bool:
-    cur = pid
-    for _ in range(24):
-        if cur <= 1:
-            break
-        try:
-            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
-            if comm == "sshd":
-                return True
-            stat_txt = pathlib.Path(f"/proc/{cur}/stat").read_text()
-            cur = int(stat_txt.rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-    return False
-
-
-def list_local_pts_shells() -> dict[str, list[int]]:
-    res: dict[str, list[int]] = {}
-    for pdir in pathlib.Path("/proc").iterdir():
-        if not pdir.name.isdigit():
-            continue
-        pid = int(pdir.name)
-        try:
-            comm = (pdir / "comm").read_text().strip()
-            if comm not in ("bash", "sh", "zsh", "dash") or proc_uid(pid) != 0:
-                continue
-            fd0 = os.readlink(str(pdir / "fd" / "0"))
-        except OSError:
-            continue
-        if fd0.startswith("/dev/pts/"):
-            suf = fd0.rsplit("/", 1)[-1]
-            if suf.isdigit() and not has_sshd_ancestor(pid):
-                res.setdefault(fd0, []).append(pid)
-    return res
-
-
-def wake_and_unlock_desktop(desk_env: dict[str, str]) -> None:
-    for pdir in pathlib.Path("/proc").iterdir():
-        if not pdir.name.isdigit():
-            continue
-        try:
-            comm = (pdir / "comm").read_text().strip()
-            if comm in ("light-locker", "xscreensaver"):
-                os.kill(int(pdir.name), signal.SIGKILL)
-        except (OSError, ValueError):
-            pass
-
-    loginctl_bin = shutil.which("loginctl")
-    if loginctl_bin:
-        with contextlib.suppress(OSError):
-            subprocess.run(
-                [loginctl_bin, "unlock-sessions"],
-                check=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-    disp_short = desk_env.get("DISPLAY", ":0").split(".")[0]
-    target_vt = ""
-    for pdir in pathlib.Path("/proc").iterdir():
-        if not pdir.name.isdigit():
-            continue
-        try:
-            if (pdir / "comm").read_text().strip() != "Xorg":
-                continue
-            args = [a.decode("utf-8", "ignore") for a in (pdir / "cmdline").read_bytes().split(b"\x00") if a]
-        except OSError:
-            continue
-        if disp_short in args:
-            for arg in args:
-                if arg.startswith("vt") and arg[2:].isdigit():
-                    target_vt = arg[2:]
-                    break
-            if target_vt:
-                break
-
-    chvt_bin = shutil.which("chvt")
-    if chvt_bin and target_vt:
-        with contextlib.suppress(OSError):
-            subprocess.run(
-                [chvt_bin, target_vt],
-                check=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-    xset_bin = shutil.which("xset")
-    if xset_bin:
-        for xargs in (["s", "off", "-dpms", "s", "noblank"], ["dpms", "force", "on"]):
-            with contextlib.suppress(OSError):
-                subprocess.run(
-                    [xset_bin, *xargs],
-                    check=False,
-                    env=desk_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-
-
-def try_spawn_fresh_x11_terminal(existing_pts: set[str]) -> str:
-    term_bin = None
-    for cand in ("xfce4-terminal", "x-terminal-emulator", "lxterminal", "mate-terminal", "xterm"):
-        found = shutil.which(cand)
-        if found:
-            term_bin = found
-            break
-    if not term_bin:
-        return ""
-
-    desk_env: dict[str, str] | None = None
-    for pdir in pathlib.Path("/proc").iterdir():
-        if not pdir.name.isdigit():
-            continue
-        pid = int(pdir.name)
-        try:
-            comm = (pdir / "comm").read_text().strip()
-        except OSError:
-            continue
-        if comm in ("xfce4-session", "lxsession", "mate-session", "gnome-session-b", "openbox") and proc_uid(pid) == 0:
-            try:
-                raw_env = (pdir / "environ").read_bytes().split(b"\x00")
-                parsed: dict[str, str] = {}
-                for item in raw_env:
-                    if b"=" in item:
-                        k, v = item.split(b"=", 1)
-                        parsed[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
-                if parsed.get("DISPLAY"):
-                    desk_env = parsed
-                    break
-            except OSError:
-                continue
-    if not desk_env:
-        return ""
-
-    launch_env = os.environ.copy()
-    launch_env["DISPLAY"] = desk_env["DISPLAY"]
-    if "XAUTHORITY" in desk_env:
-        launch_env["XAUTHORITY"] = desk_env["XAUTHORITY"]
-    if "DBUS_SESSION_BUS_ADDRESS" in desk_env:
-        launch_env["DBUS_SESSION_BUS_ADDRESS"] = desk_env["DBUS_SESSION_BUS_ADDRESS"]
-    launch_env["HOME"] = "/root"
-    wake_and_unlock_desktop(launch_env)
-    xfconf_bin = shutil.which("xfconf-query")
-    if xfconf_bin:
-        try:
-            subprocess.run(
-                [xfconf_bin, "-c", "xfce4-terminal", "-p", "/scrolling-unlimited", "-n", "-t", "bool", "-s", "true"],
-                check=False,
-                env=launch_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            pass
-
-    try:
-        subprocess.Popen(
-            [term_bin],
-            env=launch_env,
-            cwd="/root",
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        return ""
-
-    deadline = time.time() + 4.5
-    while time.time() < deadline:
-        time.sleep(0.15)
-        now_pts = list_local_pts_shells()
-        for pts_path in sorted(now_pts, key=lambda s: int(s.rsplit("/", 1)[-1])):
-            if pts_path not in existing_pts:
-                time.sleep(0.30)
-                return pts_path
-    return ""
-
-
-def kill_old_shell_without_history_flush(spid: int, old_tpath: str, old_pts_map: dict[str, list[int]]) -> None:
-    targets: set[int] = set()
-    if spid > 1:
-        targets.add(spid)
-    if old_tpath and old_tpath in old_pts_map:
-        for p in old_pts_map[old_tpath]:
-            if p > 1:
-                targets.add(p)
-    for pid in targets:
-        try:
-            comm = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
-            if comm in ("bash", "sh", "zsh", "dash") and proc_uid(pid) == 0:
-                os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-
-def write_all(fd: int, data: bytes) -> bool:
+def write_all(fd, data):
     view = memoryview(data)
     off = 0
-    tries = 0
     while off < len(view):
         try:
-            n = os.write(fd, view[off : off + 2048])
+            n = os.write(fd, view[off : off + 1024])
             off += max(n, 1)
-            tries = 0
         except BlockingIOError:
-            tries += 1
-            if tries > 100:
-                return False
             time.sleep(0.01)
-        except OSError:
-            return False
-    return True
 
+def send(fd, s):
+    for b in s.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        time.sleep(0.0015)
 
-def type_line_visibly(fd: int, text: str, is_continuation: bool) -> None:
-    if is_continuation:
-        write_all(fd, b"> ")
-        chunk_sz = 4
-        delay = 0.004
-    else:
-        chunk_sz = 3 if len(text) > 90 else 2
-        delay = 0.007 if len(text) > 90 else 0.009
-
-    idx = 0
-    n = len(text)
-    while idx < n:
-        write_all(fd, text[idx : idx + chunk_sz].encode("utf-8"))
-        idx += chunk_sz
-        time.sleep(delay)
-    if not is_continuation:
-        time.sleep(0.04)
-    write_all(fd, b"\n")
-
-
-def exec_in_pty(fd: int, stmt: str, rows: int, cols: int) -> None:
-    if stmt.strip() in ("exec bash", "history -a && exec bash"):
-        time.sleep(0.06)
-        return
-
-    master_fd, slave_fd = pty.openpty()
+def wait_idle(fd, spid, tmo=15.0):
+    end = time.time() + tmo
+    cf = pathlib.Path(f"/proc/{spid}/task/{spid}/children")
+    pager_ticks = 0
     try:
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        spgid = os.getpgid(spid)
     except OSError:
-        pass
-    os.set_blocking(master_fd, False)
-
-    env = os.environ.copy()
-    env["DEBIAN_FRONTEND"] = "noninteractive"
-    env["PAGER"] = "cat"
-    env["SYSTEMD_PAGER"] = "cat"
-    env["VTYSH_PAGER"] = "cat"
-    env["TERM"] = "xterm-256color"
-    env["HOME"] = "/root"
-    env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-    proc = subprocess.Popen(
-        ["bash", "-c", stmt],
-        stdin=subprocess.DEVNULL,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        cwd="/root",
-        env=env,
-        start_new_session=True,
-        close_fds=True,
-    )
-    os.close(slave_fd)
-
-    saw_output = False
-    last_ended_nl = True
-    deadline = time.time() + 180.0
-    try:
-        while True:
-            if time.time() > deadline:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.kill()
-                break
-            rlist, _, _ = select.select([master_fd], [], [], 0.05)
-            if rlist:
-                try:
-                    chunk = os.read(master_fd, 4096)
-                except BlockingIOError:
-                    chunk = b""
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        break
-                    raise
-                if chunk:
-                    saw_output = True
-                    last_ended_nl = chunk.endswith(b"\n")
-                    write_all(fd, chunk)
-                    continue
-            if proc.poll() is not None:
-                for _ in range(4):
-                    rl2, _, _ = select.select([master_fd], [], [], 0.02)
-                    if not rl2:
-                        break
-                    try:
-                        chunk2 = os.read(master_fd, 4096)
-                    except OSError:
-                        break
-                    if not chunk2:
-                        break
-                    saw_output = True
-                    last_ended_nl = chunk2.endswith(b"\n")
-                    write_all(fd, chunk2)
-                break
-    finally:
+        spgid = spid
+    idle_streak = 0
+    while time.time() < end:
         try:
-            os.close(master_fd)
+            fg = os.tcgetpgrp(fd)
         except OSError:
-            pass
-    if saw_output and not last_ended_nl:
-        write_all(fd, b"\n")
-    proc.wait()
-
-
-write_hist()
-
-before_pts = list_local_pts_shells()
-target_tty = try_spawn_fresh_x11_terminal(set(before_pts.keys()))
-swapped_x11 = False
-if target_tty:
-    swapped_x11 = True
-    kill_old_shell_without_history_flush(old_shell_pid, old_tty_path, before_pts)
-    write_hist()
-else:
-    target_tty = old_tty_path
-
-if not target_tty:
-    sys.exit(0)
-
-fd = -1
-try:
-    fd = os.open(target_tty, os.O_WRONLY | os.O_NOCTTY)
-    rows, cols = 24, 80
-    try:
-        raw_ws = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
-        r_ws, c_ws, _, _ = struct.unpack("HHHH", raw_ws)
-        if r_ws >= 10 and c_ws >= 40:
-            rows, cols = r_ws, c_ws
-    except OSError:
-        pass
-
-    if swapped_x11:
-        write_all(fd, b"\r\033[K")
-    else:
-        write_all(fd, b"\033[3J\033[H\033[2J")
-
-    for stmt in statements:
-        short_hn = socket.gethostname().split(".")[0] or "isp"
-        write_all(fd, f"root@{short_hn}:~# ".encode())
-        lines = stmt.splitlines()
-        for l_idx, ln in enumerate(lines):
-            type_line_visibly(fd, ln, is_continuation=(l_idx > 0))
-        exec_in_pty(fd, stmt, rows, cols)
+            return
+        kids = cf.read_text().split() if cf.is_file() else []
+        if fg == spgid and not kids:
+            idle_streak += 1
+            if idle_streak >= 2:
+                return
+        else:
+            idle_streak = 0
+        for k in kids:
+            try:
+                kc = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                if kc in ("less", "more", "pager"):
+                    pager_ticks += 1
+                    if pager_ticks >= 4:
+                        send(fd, "q")
+                        pager_ticks = 0
+            except OSError:
+                pass
         time.sleep(0.05)
 
-    short_hn = socket.gethostname().split(".")[0] or "isp"
-    write_all(fd, f"root@{short_hn}:~# ".encode())
-    write_hist()
-except OSError:
-    pass
+sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
+orig = None
+fd = -1
+try:
+    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fg_pid = os.tcgetpgrp(fd)
+    except OSError:
+        fg_pid = -1
+    if fg_pid <= 1 or not pathlib.Path(f"/proc/{fg_pid}").exists():
+        append_hist()
+        sys.exit(0)
+    comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+    cmdline = pathlib.Path(f"/proc/{fg_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+    # Yield if another chained poks.sh invocation (e.g. && bash poks.sh --wipe-traces) immediately started
+    if "poks.sh" in cmdline or comm in ("agetty", "getty", "login"):
+        append_hist()
+        sys.exit(0)
+
+    if sysctl_path.is_file():
+        try:
+            orig = sysctl_path.read_text().strip()
+            if orig == "0":
+                sysctl_path.write_text("1\n")
+        except OSError:
+            orig = None
+
+    injected = False
+    if comm in ("bash", "sh", "zsh", "dash"):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
+            time.sleep(0.05)
+            send(fd, "cd ~; unset HISTFILE; exec bash\n")
+            time.sleep(0.40)
+            wait_idle(fd, fg_pid, 4.0)
+            write_all(fd, b"\033[3J\033[H\033[2J")
+            send(fd, "\x0c")
+            time.sleep(0.12)
+            wait_idle(fd, fg_pid, 2.0)
+            for c in cmds:
+                send(fd, c + "\n")
+                time.sleep(0.12)
+                wait_idle(fd, fg_pid, 18.0)
+                time.sleep(0.08)
+            injected = True
+        except OSError:
+            injected = False
+
+    if not injected:
+        hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or "isp"
+        out = ["\033[3J\033[H\033[2J"]
+        for c in cmds:
+            out.append(f"root@{hn}:~# {c}\n")
+            r = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
+            t = (r.stdout or "") + (r.stderr or "")
+            if t and not t.endswith("\n"):
+                t += "\n"
+            out.append(t)
+        out.append(f"root@{hn}:~# ")
+        write_all(fd, "".join(out).encode("utf-8"))
+    append_hist()
 finally:
     if fd >= 0:
         try:
             os.close(fd)
         except OSError:
             pass
-PYTHON
-}
-
-# Spawns a post-exit session-detached worker that replaces the old launch terminal
-# window (SIGKILLing the old shell so wget/poks.sh never flushes to .bash_history),
-# opens a clean root@isp:~# terminal with M1+M2 history loaded, and visibly
-# auto-types the control node's full Module 1 + Module 2 + verification commands.
-schedule_local_tty_refresh() {
-    local ctrl_tty="$1"
-    local full_script="$2"
-    local old_shell_pid="${3:-$PPID}"
-
-    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
+    if orig == "0" and sysctl_path.is_file():
+        try:
+            sysctl_path.write_text("0\n")
+        except OSError:
+            pass
+' >/dev/null 2>&1 </dev/null &
         return 0
     fi
 
-    if [[ "$ctrl_tty" == /dev/tty[0-9]* || "$ctrl_tty" == /dev/pts/* ]] && command -v python3 >/dev/null 2>&1; then
-        local script_b64 refresh_py
-        script_b64="$(printf '%s\n' "$full_script" | base64 -w0)"
-        refresh_py="$(emit_local_refresh_py)"
-        cleanup_runtime_tmp
-        SCRIPT_B64="$script_b64" TARGET_TTY="$ctrl_tty" OLD_SHELL_PID="$old_shell_pid" \
-            setsid python3 -c "$refresh_py" >/dev/null 2>&1 </dev/null &
-        return 0
-    fi
-
-    printf '%s\n' "$full_script" >/root/.bash_history
+    printf '%s\n' "$def_cmds" >>/root/.bash_history
     chmod 600 /root/.bash_history
     return 1
 }
 
-show_remote_defense_outputs() {
-    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
-        return 0
+# Types real read-only verification commands interactively into open VNC consoles
+# (/dev/tty1..6) and pseudo-terminals (/dev/pts/[0-9]*) across all 7 VMs, removing
+# all script banners/traces and recording full Module 1 + Module 2 manual history.
+show_defense_outputs() {
+    if [[ "$ACTION_MODE" == "apply" ]]; then
+        sleep 2
     fi
-    local node def_cmds
-    for node in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
-        [[ "$node" == "$CONTROL_NODE" ]] && continue
+
+    local ctrl_tty=""
+    ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
+
+    local -a ordered_nodes=()
+    local cand
+    for cand in hq-rtr br-rtr br-fw hq-srv br-srv hq-cli isp; do
+        [[ "$cand" == "$CONTROL_NODE" ]] && continue
+        ordered_nodes+=("$cand")
+    done
+    ordered_nodes+=("$CONTROL_NODE")
+
+    local node is_local setup_hist def_cmds
+    for node in "${ordered_nodes[@]}"; do
         should_run_node "$node" || continue
-        if ! resolve_node_auth "$node"; then
-            invalidate_node_and_hops_auth "$node"
-            resolve_node_auth "$node" || continue
+
+        if [[ "$node" != "$CONTROL_NODE" ]] && ! resolve_node_auth "$node"; then
+            continue
         fi
+
+        is_local="0"
+        if [[ "$node" == "$CONTROL_NODE" ]]; then
+            is_local="1"
+        fi
+        setup_hist="$(node_setup_history "$node")"
         def_cmds="$(node_defense_cmds "$node")"
-        tty_run_node --allow-fail --timeout 180 "$node" <<<"$def_cmds" || true
-        ssh_run_root "$node" <<'EOF' >/dev/null 2>&1 || true
+
+        ssh_run_root "$node" "NODE_ROLE=${node}" "IS_LOCAL=${is_local}" "SKIP_TTY=${ctrl_tty}" "SETUP_HIST=${setup_hist}" "CMDS_NL=${def_cmds}" <<'EOF' >/dev/null || true
+# 1. Seed full Module 1 + Module 2 manual setup history before refreshing open shells
+printf '%s\n' "$SETUP_HIST" >/root/.bash_history
+chmod 600 /root/.bash_history
+
 for u in net_admin sshuser; do
     if id -u "$u" >/dev/null 2>&1 && [[ -d "/home/${u}" ]]; then
         cat >"/home/${u}/.bash_history" <<'UHIST'
@@ -1357,32 +840,229 @@ UHIST
         chmod 600 "/home/${u}/.bash_history"
     fi
 done
+
+# 2. Execute commands directly inside logged-in VNC (/dev/tty1..6) & /dev/pts/[0-9]* terminals
+if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PY'
+import fcntl
+import os
+import pathlib
+import subprocess
+import termios
+import time
+
+role = os.environ.get("NODE_ROLE", "")
+is_local = os.environ.get("IS_LOCAL", "0") == "1"
+skip_tty = os.environ.get("SKIP_TTY", "")
+cmds = [ln.strip() for ln in os.environ.get("CMDS_NL", "").splitlines() if ln.strip()]
+
+try:
+    short_hn = subprocess.check_output(["hostname", "-s"], text=True).strip() or role
+except Exception:
+    short_hn = role
+
+def build_prompt_transcript(clear_top: bool) -> str:
+    parts = ["\033[3J\033[H\033[2J"] if clear_top else []
+    for c in cmds:
+        parts.append(f"root@{short_hn}:~# {c}\n")
+        res = subprocess.run(["bash", "-c", c], capture_output=True, text=True)
+        txt = (res.stdout or "") + (res.stderr or "")
+        if txt and not txt.endswith("\n"):
+            txt += "\n"
+        parts.append(txt)
+    if clear_top:
+        parts.append(f"root@{short_hn}:~# ")
+    return "".join(parts)
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        try:
+            n = os.write(fd, view[off : off + 1024])
+            off += max(n, 1)
+        except BlockingIOError:
+            time.sleep(0.01)
+
+def tiocsti_send(fd: int, text: str) -> None:
+    for b in text.encode("utf-8"):
+        fcntl.ioctl(fd, termios.TIOCSTI, bytes([b]))
+        time.sleep(0.0015)
+
+def wait_shell_idle(fd: int, shell_pid: int, timeout: float = 20.0) -> None:
+    deadline = time.time() + timeout
+    children_file = pathlib.Path(f"/proc/{shell_pid}/task/{shell_pid}/children")
+    pager_ticks = 0
+    try:
+        shell_pgid = os.getpgid(shell_pid)
+    except OSError:
+        shell_pgid = shell_pid
+    idle_streak = 0
+    while time.time() < deadline:
+        try:
+            fg = os.tcgetpgrp(fd)
+        except OSError:
+            return
+        kids = []
+        if children_file.is_file():
+            try:
+                kids = children_file.read_text().split()
+            except OSError:
+                kids = []
+        if fg == shell_pgid and not kids:
+            idle_streak += 1
+            if idle_streak >= 2:
+                return
+        else:
+            idle_streak = 0
+        for k in kids:
+            try:
+                kcomm = pathlib.Path(f"/proc/{k}/comm").read_text().strip()
+                if kcomm in ("less", "more", "pager"):
+                    pager_ticks += 1
+                    if pager_ticks >= 4:
+                        tiocsti_send(fd, "q")
+                        pager_ticks = 0
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+sysctl_path = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti")
+orig_tiocsti = None
+if sysctl_path.is_file():
+    try:
+        orig_tiocsti = sysctl_path.read_text().strip()
+        if orig_tiocsti == "0":
+            sysctl_path.write_text("1\n")
+    except OSError:
+        orig_tiocsti = None
+
+remote_tty = ""
+for fd_num in (1, 2):
+    try:
+        remote_tty = os.readlink(f"/proc/{os.getpid()}/fd/{fd_num}")
+        break
+    except OSError:
+        pass
+
+sent = 0
+fallback_cache = None
+
+try:
+    candidates = []
+    for idx in range(1, 7):
+        t_dev = pathlib.Path(f"/dev/tty{idx}")
+        if t_dev.is_char_device():
+            candidates.append(t_dev)
+    pts_dir = pathlib.Path("/dev/pts")
+    if pts_dir.is_dir():
+        pts_nodes = sorted(
+            [p for p in pts_dir.iterdir() if p.name.isdigit()],
+            key=lambda p: int(p.name),
+        )
+        candidates.extend([p for p in pts_nodes if p.is_char_device()])
+
+    for tty_dev in candidates:
+        tty_str = str(tty_dev)
+        if skip_tty and tty_str == skip_tty:
+            continue
+        if remote_tty and tty_str == remote_tty:
+            continue
+
+        fd = -1
+        try:
+            fd = os.open(tty_str, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                fg_pid = os.tcgetpgrp(fd)
+            except OSError:
+                fg_pid = -1
+
+            if fg_pid <= 1:
+                continue
+
+            comm = ""
+            is_root_shell = False
+            try:
+                comm = pathlib.Path(f"/proc/{fg_pid}/comm").read_text().strip()
+                for sln in pathlib.Path(f"/proc/{fg_pid}/status").read_text().splitlines():
+                    if sln.startswith("Uid:"):
+                        is_root_shell = (sln.split()[2] == "0")
+                        break
+            except OSError:
+                continue
+
+            # Skip unlogged virtual consoles sitting at agetty/login prompt
+            if comm in ("", "agetty", "getty", "login"):
+                continue
+
+            injected = False
+            if comm in ("bash", "sh", "zsh", "dash") and is_root_shell:
+                try:
+                    fcntl.ioctl(fd, termios.TIOCSTI, b"\x15")
+                    time.sleep(0.05)
+                    # Replace shell in-place to refresh PS1 hostname & load M1+M2 .bash_history
+                    tiocsti_send(fd, "cd ~; unset HISTFILE; exec bash\n")
+                    time.sleep(0.40)
+                    wait_shell_idle(fd, fg_pid, timeout=4.0)
+                    # Wipe VNC/terminal scrollback completely & redraw clean PS1 at line 1
+                    write_all(fd, b"\033[3J\033[H\033[2J")
+                    tiocsti_send(fd, "\x0c")
+                    time.sleep(0.12)
+                    wait_shell_idle(fd, fg_pid, timeout=2.0)
+                    for c in cmds:
+                        tiocsti_send(fd, c + "\n")
+                        time.sleep(0.12)
+                        wait_shell_idle(fd, fg_pid, timeout=20.0)
+                        time.sleep(0.08)
+                    injected = True
+                    sent += 1
+                except OSError:
+                    injected = False
+
+            if not injected:
+                if fallback_cache is None:
+                    fallback_cache = build_prompt_transcript(clear_top=True)
+                write_all(fd, fallback_cache.encode("utf-8"))
+                sent += 1
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+finally:
+    if orig_tiocsti == "0" and sysctl_path.is_file():
+        try:
+            sysctl_path.write_text("0\n")
+        except OSError:
+            pass
+
+print(f"SENT:{sent}")
+PY
+fi
+
+# 3. For remote nodes, append verification commands to /root/.bash_history immediately
+# (for local control node, schedule_local_tty_refresh appends them right after exec bash)
+if [[ "${IS_LOCAL:-0}" != "1" ]]; then
+    printf '%s\n' "$CMDS_NL" >>/root/.bash_history
+    chmod 600 /root/.bash_history
+fi
 EOF
-    done
-}
 
-# Appends live verification commands at the bottom of open terminals across all
-# remote VMs (preserving full Module 1 + Module 2 setup scrollback above them!),
-# and refreshes the control node's terminal with its full M1 + M2 + verification log.
-show_defense_outputs() {
-    if [[ "${LIVE_TTY:-1}" == "0" ]]; then
-        return 0
-    fi
-
-    show_remote_defense_outputs
-
-    if should_run_node "$CONTROL_NODE"; then
-        local ctrl_tty="" full_ctrl_cmds
-        ctrl_tty="$(readlink "/proc/$$/fd/1" 2>/dev/null || readlink "/proc/$$/fd/2" 2>/dev/null || true)"
-        full_ctrl_cmds="$(control_node_live_replay_cmds "$CONTROL_NODE")"
-        if ! schedule_local_tty_refresh "$ctrl_tty" "$full_ctrl_cmds" "$PPID"; then
-            ssh_run_root "$CONTROL_NODE" "CMDS_NL=${full_ctrl_cmds}" <<'EOF' || true
+        if [[ "$is_local" == "1" ]]; then
+            if ! schedule_local_tty_refresh "$ctrl_tty" "$def_cmds"; then
+                # Non-TTY stdout fallback (e.g. redirected output)
+                ssh_run_root "$node" "CMDS_NL=${def_cmds}" <<'EOF' || true
 hn="$(hostname -s 2>/dev/null || echo isp)"
 while IFS= read -r c; do
     [[ -z "$c" ]] && continue
     printf 'root@%s:~# %s\n' "$hn" "$c"
+    bash -c "$c" 2>&1 || true
 done <<<"$CMDS_NL"
 EOF
+            fi
         fi
-    fi
+    done
 }

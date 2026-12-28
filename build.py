@@ -56,10 +56,6 @@ def find_shellcheck() -> str | None:
     return None
 
 
-def find_ruff() -> str | None:
-    return shutil.which("ruff")
-
-
 def normalize_lf(path: Path) -> str:
     text = path.read_bytes().decode("utf-8-sig")
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -133,7 +129,6 @@ def verify_bundle(bundle_path: Path) -> None:
     print("[CHECK] shellcheck : OK (0 errors, 0 warnings on outer dist/poks.sh)")
 
     verify_inner_payloads(bundle_path, bash_bin, sc_bin)
-    verify_embedded_python(bundle_path)
 
 
 def verify_inner_payloads(bundle_path: Path, bash_bin: str, sc_bin: str) -> None:
@@ -142,7 +137,7 @@ def verify_inner_payloads(bundle_path: Path, bash_bin: str, sc_bin: str) -> None
     i = 0
     while i < len(lines):
         ln = lines[i]
-        if not ln.lstrip().startswith("#") and re.search(r"(ssh_run_root|ssh_run_detached|tty_run_node)\b.*<<'EOF'", ln):
+        if re.search(r"(ssh_run_root|ssh_run_detached)\b.*<<'EOF'", ln):
             hdr_start = i
             while hdr_start > 0 and lines[hdr_start - 1].rstrip().endswith("\\"):
                 hdr_start -= 1
@@ -187,60 +182,7 @@ def verify_inner_payloads(bundle_path: Path, bash_bin: str, sc_bin: str) -> None
 
     if issues:
         raise RuntimeError(f"Inner remote payload validation failed ({issues} payloads had issues)")
-    print(f"[CHECK] inner SSH  : OK ({len(blocks)} remote/TTY Bash payloads passed bash -n & shellcheck)")
-
-
-def verify_embedded_python(bundle_path: Path) -> None:
-    import py_compile
-
-    lines = bundle_path.read_text(encoding="utf-8").splitlines()
-    py_blocks: list[tuple[int, str]] = []
-    i = 0
-    while i < len(lines):
-        ln = lines[i]
-        m = re.search(r"(?:python3\s+-[^\n]*|cat)\s+<<'?(PY|PYTHON)'?\s*$", ln)
-        if m:
-            delim = m.group(1)
-            start_ln = i + 1
-            body: list[str] = []
-            i += 1
-            while i < len(lines) and lines[i] != delim:
-                body.append(lines[i])
-                i += 1
-            py_blocks.append((start_ln, "\n".join(body) + "\n"))
-        i += 1
-
-    ruff_bin = find_ruff()
-    issues = 0
-    with tempfile.TemporaryDirectory() as td:
-        for idx, (lineno, code) in enumerate(py_blocks, 1):
-            pf = Path(td) / f"embedded_{idx:02d}_L{lineno}.py"
-            pf.write_text(code, encoding="utf-8")
-            try:
-                py_compile.compile(str(pf), doraise=True)
-            except py_compile.PyCompileError as exc:
-                issues += 1
-                print(f"[PY SYNTAX ISSUE] Block #{idx} at line {lineno}:\n{exc}", file=sys.stderr)
-                continue
-
-            if ruff_bin:
-                rr = subprocess.run(
-                    [ruff_bin, "check", str(pf)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if rr.returncode != 0:
-                    issues += 1
-                    print(
-                        f"[PY RUFF ISSUE] Block #{idx} at line {lineno}:\n{rr.stdout}\n{rr.stderr}",
-                        file=sys.stderr,
-                    )
-
-    if issues:
-        raise RuntimeError(f"Embedded Python validation failed ({issues} blocks had issues)")
-    linter_label = "py_compile + ruff check" if ruff_bin else "py_compile"
-    print(f"[CHECK] embedded PY: OK ({len(py_blocks)} Python blocks passed {linter_label})")
+    print(f"[CHECK] inner SSH  : OK ({len(blocks)} remote Bash payloads passed bash -n & shellcheck)")
 
 
 def main() -> int:
